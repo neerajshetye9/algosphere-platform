@@ -2,13 +2,32 @@ import math
 from typing import List, Dict, Any
 from backend.app.schemas.schemas import BacktestTradeSchema, EquityPoint
 
+import math
+from typing import List, Dict, Any
+from backend.app.schemas.schemas import BacktestTradeSchema, EquityPoint
+
+# Standard trading periods per year (NSE: 375 mins/day, 252 trading days/year)
+PERIODS_PER_YEAR = {
+    "1m": 252 * 375,       # 94,500
+    "5m": 252 * 75,        # 18,900
+    "15m": 252 * 25,       # 6,300
+    "30m": int(252 * 12.5),# 3,150
+    "1h": int(252 * 6.25), # 1,575
+    "1d": 252,             # 252
+}
+
 class MetricsCalculator:
     @staticmethod
     def compute(
         initial_capital: float,
         trades: List[BacktestTradeSchema],
-        equity_series: List[Dict[str, Any]]
+        equity_series: List[Dict[str, Any]],
+        timeframe: str = "1d"
     ) -> Dict[str, Any]:
+        # Determine annualization factor based on candle timeframe
+        tf_key = timeframe.lower() if timeframe else "1d"
+        periods_per_year = PERIODS_PER_YEAR.get(tf_key, 252)
+
         # Calculate equity points and drawdown regardless of trade count
         peak = initial_capital
         max_dd_pct = 0.0
@@ -58,13 +77,13 @@ class MetricsCalculator:
         
         profit_factor = round(total_profit / total_loss, 2) if total_loss > 0 else (99.0 if total_profit > 0 else 0.0)
 
-        # Sharpe ratio (annualized, assuming risk-free rate 0.06 / 252)
+        # Frequency-aware Sharpe ratio (annualized, benchmark rf = 6% per annum)
         if len(returns) > 1:
             mean_ret = sum(returns) / len(returns)
             variance = sum((r - mean_ret) ** 2 for r in returns) / (len(returns) - 1)
             std_ret = math.sqrt(variance)
-            rf_daily = 0.06 / 252.0
-            sharpe = round(((mean_ret - rf_daily) / std_ret) * math.sqrt(252), 2) if std_ret > 0 else 0.0
+            rf_period = 0.06 / float(periods_per_year)
+            sharpe = round(((mean_ret - rf_period) / std_ret) * math.sqrt(periods_per_year), 2) if std_ret > 0 else 0.0
         else:
             sharpe = 0.0
 

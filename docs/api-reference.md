@@ -12,7 +12,7 @@ All REST endpoints are versioned under `/api/v1`.
 - `GET /api/v1/market/instruments` — Retrieve tradeable instruments (NSE, NASDAQ)
 - `GET /api/v1/market/quotes` — Retrieve latest quotes with price change & percentage
 - `GET /api/v1/market/candles?symbol=NIFTY50&timeframe=5m` — Fetch OHLCV candles from Parquet
-- `POST /api/v1/market/replay/control` — Control market replay (`start`, `pause`, `resume`, `stop`, `set_speed`)
+- `POST /api/v1/market/replay/control` — Control market replay (`start`, `pause`, `resume`, `stop`, `set_speed`) with multi-user `session_id` isolation
 
 ## Watchlists
 - `GET /api/v1/watchlists` — List user's custom watchlists
@@ -35,6 +35,7 @@ All REST endpoints are versioned under `/api/v1`.
 
 ## Paper Trading Orders & Portfolio
 - `POST /api/v1/orders` — Place a simulated paper-trading order (Market, Limit, StopLoss)
+- `DELETE /api/v1/orders/{order_id}` — Cancel a pending simulated order
 - `GET /api/v1/orders` — View order book
 - `GET /api/v1/trades` — View filled trades history
 - `GET /api/v1/portfolio` — Real-time virtual balance, equity, and positions

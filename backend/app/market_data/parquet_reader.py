@@ -7,6 +7,15 @@ from backend.app.schemas.schemas import Candle
 from backend.app.config import settings
 from backend.app.core.logging import logger
 
+import os
+from typing import List, Optional, Dict
+from datetime import datetime
+import pyarrow.parquet as pq
+import pyarrow.compute as pc
+from backend.app.schemas.schemas import Candle
+from backend.app.config import settings
+from backend.app.core.logging import logger
+
 class ParquetDataReader:
     @staticmethod
     def get_dataset_path(symbol: str) -> str:
@@ -15,9 +24,10 @@ class ParquetDataReader:
         if os.path.exists(local_file):
             return local_file
         # Look for symbol with any extension
-        for f in os.listdir(settings.LOCAL_PARQUET_DIR):
-            if f.startswith(symbol) and f.endswith(".parquet"):
-                return os.path.join(settings.LOCAL_PARQUET_DIR, f)
+        if os.path.exists(settings.LOCAL_PARQUET_DIR):
+            for f in os.listdir(settings.LOCAL_PARQUET_DIR):
+                if f.startswith(symbol) and f.endswith(".parquet"):
+                    return os.path.join(settings.LOCAL_PARQUET_DIR, f)
         raise FileNotFoundError(f"Parquet dataset for {symbol} not found in {settings.LOCAL_PARQUET_DIR}")
 
     @classmethod
@@ -30,8 +40,8 @@ class ParquetDataReader:
         limit: Optional[int] = None
     ) -> List[Candle]:
         """
-        Reads Parquet data via PyArrow, applying column projection and date filtering.
-        Resamples into requested timeframe (1m, 5m, 15m, 30m, 1h, 1d).
+        Reads Parquet data via PyArrow, applying column projection, data validation,
+        and session/timestamp-aware resampling (1m, 3m, 5m, 15m, 30m, 1h, 1d).
         """
         filepath = cls.get_dataset_path(symbol)
         
@@ -56,19 +66,35 @@ class ParquetDataReader:
         n = len(pydict["datetime"])
         
         raw_candles: List[Candle] = []
+        invalid_count = 0
+
         for i in range(n):
+            o = float(pydict["open"][i])
+            h = float(pydict["high"][i])
+            l = float(pydict["low"][i])
+            c = float(pydict["close"][i])
+            v = float(pydict["volume"][i])
+            
+            # Data validation: reject invalid financial bars
+            if h < l or o <= 0 or h <= 0 or l <= 0 or c <= 0 or v < 0:
+                invalid_count += 1
+                continue
+
             raw_candles.append(
                 Candle(
                     timestamp=pydict["datetime"][i],
-                    open=float(pydict["open"][i]),
-                    high=float(pydict["high"][i]),
-                    low=float(pydict["low"][i]),
-                    close=float(pydict["close"][i]),
-                    volume=float(pydict["volume"][i]),
+                    open=o,
+                    high=h,
+                    low=l,
+                    close=c,
+                    volume=v,
                     open_interest=float(pydict["open_interest"][i]) if pydict.get("open_interest") else None
                 )
             )
             
+        if invalid_count > 0:
+            logger.warning(f"Filtered out {invalid_count} corrupted or invalid candle bars from {symbol}")
+
         # Resample if timeframe > 1m
         resampled = cls._resample(raw_candles, timeframe)
         
@@ -85,13 +111,38 @@ class ParquetDataReader:
         # Map interval in minutes
         minutes_map = {
             "3m": 3, "5m": 5, "15m": 15, "30m": 30,
-            "1h": 60, "1d": 375
+            "1h": 60, "1d": 1440
         }
         interval = minutes_map.get(tf, 5)
 
+        # Session-aware and timestamp-aligned grouping
+        # Prevents cross-session contamination (e.g., merging 15:29 with 09:15 next day)
+        grouped_candles: Dict[str, List[Candle]] = {}
+
+        for c in candles:
+            # Parse timestamp to extract date and calculate session bucket
+            ts_str = c.timestamp.strip()
+            date_part = ts_str.split(" ")[0] if " " in ts_str else ts_str.split("T")[0]
+
+            if tf == "1d":
+                bucket_key = date_part
+            else:
+                try:
+                    # Parse time to find bucket within day
+                    dt = datetime.strptime(ts_str[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+                    minute_of_day = dt.hour * 60 + dt.minute
+                    bucket_index = minute_of_day // interval
+                    bucket_key = f"{date_part}_{bucket_index}"
+                except Exception:
+                    # Fallback to date part if parsing fails
+                    bucket_key = date_part
+
+            if bucket_key not in grouped_candles:
+                grouped_candles[bucket_key] = []
+            grouped_candles[bucket_key].append(c)
+
         resampled: List[Candle] = []
-        for i in range(0, len(candles), interval):
-            chunk = candles[i : i + interval]
+        for bucket_key, chunk in grouped_candles.items():
             if not chunk:
                 continue
             
