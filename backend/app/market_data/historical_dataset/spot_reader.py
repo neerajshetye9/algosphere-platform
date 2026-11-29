@@ -1,19 +1,46 @@
 import os
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union, Iterator
 from datetime import datetime, date, timedelta
 import polars as pl
 from backend.app.schemas.schemas import Candle
 from backend.app.market_data.historical_dataset.schemas import SpotPointItem, SpotCandleItem
+from backend.app.market_data.historical_dataset.discovery import DatasetDiscovery, DatasetRoot
 
 class HistoricalSpotReader:
-    def __init__(self, root: str, underlying: str = "NIFTY"):
-        self.root = root
+    def __init__(
+        self,
+        root: Union[str, DatasetDiscovery],
+        underlying: str = "NIFTY",
+        discovery: Optional[DatasetDiscovery] = None
+    ):
+        if isinstance(root, DatasetDiscovery):
+            self.discovery = root
+            self.root = self.discovery.root
+        else:
+            self.root = os.path.abspath(root)
+            self.discovery = discovery or DatasetDiscovery(self.root)
+
         self.underlying = underlying.upper()
-        self.spot_path = os.path.join(root, "spot", f"underlying={self.underlying}", "spot_1min.parquet")
+        # Default single-root path fallback
+        self.spot_path = os.path.join(self.root, "spot", f"underlying={self.underlying}", "spot_1min.parquet")
+
+    def _get_spot_files(self, start_date: Optional[date] = None, end_date: Optional[date] = None) -> List[str]:
+        """Resolves existing spot_1min.parquet files across discovered roots."""
+        matching_roots = self.discovery.get_roots_for_date_range(self.underlying, start_date, end_date)
+        files = []
+        for r in matching_roots:
+            p = r.get_spot_path(self.underlying)
+            if os.path.exists(p) and p not in files:
+                files.append(p)
+
+        # Fallback to direct path if no roots found via discovery
+        if not files and os.path.exists(self.spot_path):
+            files.append(self.spot_path)
+        return files
 
     @property
     def is_available(self) -> bool:
-        return os.path.exists(self.spot_path)
+        return len(self._get_spot_files()) > 0
 
     def load_df(
         self,
@@ -23,23 +50,29 @@ class HistoricalSpotReader:
         limit: Optional[int] = None,
         offset: int = 0
     ) -> pl.DataFrame:
-        if not self.is_available:
+        s_d = datetime.strptime(start_date[:10], "%Y-%m-%d").date() if start_date else None
+        e_d = datetime.strptime(end_date[:10], "%Y-%m-%d").date() if end_date else None
+        if single_date is not None:
+            s_d = single_date
+            e_d = single_date
+
+        files = self._get_spot_files(s_d, e_d)
+        if not files:
             return pl.DataFrame()
 
-        lf = pl.scan_parquet(self.spot_path).select(["ts", "spot"])
+        # Lazy scan parquet across all matching files
+        lf = pl.scan_parquet(files).select(["ts", "spot"])
 
         if single_date is not None:
             lf = lf.filter(pl.col("ts").dt.date() == single_date)
         else:
-            if start_date:
-                s_d = datetime.strptime(start_date[:10], "%Y-%m-%d").date()
+            if s_d:
                 lf = lf.filter(pl.col("ts").dt.date() >= s_d)
-            if end_date:
-                e_d = datetime.strptime(end_date[:10], "%Y-%m-%d").date()
+            if e_d:
                 lf = lf.filter(pl.col("ts").dt.date() <= e_d)
 
-        # If no date filter is applied, bound memory by applying limit/tail directly on LazyFrame
-        if not start_date and not end_date and single_date is None and limit and limit > 0:
+        # If bounded query on single file without date filters, slice lazily
+        if not start_date and not end_date and single_date is None and len(files) == 1 and limit and limit > 0:
             lf = lf.sort("ts").slice(offset, limit)
         else:
             lf = lf.sort("ts")
@@ -48,11 +81,11 @@ class HistoricalSpotReader:
         if df.is_empty():
             return df
 
-        # Deduplicate on timestamp
+        # Deduplicate on timestamp across potential multiple root files
         df = df.unique(subset=["ts"], keep="last").sort("ts")
-        if offset > 0 and (start_date or end_date or single_date):
+        if offset > 0 and (start_date or end_date or single_date or len(files) > 1):
             df = df.slice(offset, limit)
-        elif limit and limit > 0 and (start_date or end_date or single_date):
+        elif limit and limit > 0 and (start_date or end_date or single_date or len(files) > 1):
             df = df.head(limit)
         return df
 
@@ -83,6 +116,33 @@ class HistoricalSpotReader:
                 )
             )
         return points
+
+    def iter_points(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        batch_size: int = 5000
+    ) -> Iterator[List[SpotPointItem]]:
+        """Streaming batch generator for research and backtesting."""
+        df = self.load_df(start_date=start_date, end_date=end_date, limit=None, offset=0)
+        if df.is_empty():
+            return
+
+        total = len(df)
+        for i in range(0, total, batch_size):
+            chunk = df.slice(i, batch_size)
+            batch: List[SpotPointItem] = []
+            for row in chunk.iter_rows(named=True):
+                ts_val = row["ts"]
+                ts_str = ts_val.isoformat() if hasattr(ts_val, "isoformat") else str(ts_val)
+                batch.append(
+                    SpotPointItem(
+                        timestamp=ts_str,
+                        spot=round(float(row["spot"]), 2),
+                        is_point=True
+                    )
+                )
+            yield batch
 
     def get_candles(
         self,
@@ -174,3 +234,16 @@ class HistoricalSpotReader:
             candles.append(c)
 
         return candles
+
+    def iter_candles(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        timeframe: str = "1m",
+        batch_size: int = 5000
+    ) -> Iterator[List[Candle]]:
+        """Streaming batch generator for candles."""
+        candles = self.get_candles(start_date=start_date, end_date=end_date, timeframe=timeframe, limit=None)
+        total = len(candles)
+        for i in range(0, total, batch_size):
+            yield candles[i:i + batch_size]

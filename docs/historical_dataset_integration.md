@@ -10,11 +10,43 @@ The integration is architected without altering raw Parquet files, without compr
 
 ## 2. Dataset Architecture & Directory Layout
 
-The historical dataset uses Polars lazy scanning with Hive directory partitioning. It is kept separate from the repository source code and configured via an environment variable.
+AlgoSphere supports both **single-root yearly datasets** and **multi-year parent directory layouts** seamlessly:
+
+### A. Multi-Year Parent Directory Layout (Recommended)
+`HISTORICAL_DATA_ROOT` points to a parent directory containing independent yearly dataset roots:
 
 ```text
-<HISTORICAL_DATA_ROOT>/
-│
+<HISTORICAL_DATA_ROOT>/ (e.g., /path/to/dataset)
+├── NIFTY_1MIN_2024/
+│   ├── _manifest.json
+│   ├── market_data.py
+│   ├── verify.py
+│   ├── spot/underlying=NIFTY/spot_1min.parquet
+│   ├── futures/underlying=NIFTY/futures_1min_*.parquet
+│   └── options/underlying=NIFTY/year=2024/month=*/part.parquet
+├── NIFTY_1MIN_2025/
+│   ├── _manifest.json
+│   ├── market_data.py
+│   ├── verify.py
+│   ├── spot/underlying=NIFTY/spot_1min.parquet
+│   ├── futures/underlying=NIFTY/futures_1min_*.parquet
+│   └── options/underlying=NIFTY/year=2025/month=*/part.parquet
+└── NIFTY_1MIN_2026/
+    ├── _manifest.json
+    ├── market_data.py
+    ├── verify.py
+    ├── spot/underlying=NIFTY/spot_1min.parquet
+    ├── futures/underlying=NIFTY/futures_1min_*.parquet
+    └── options/underlying=NIFTY/year=2026/month=*/part.parquet
+```
+
+AlgoSphere auto-discovers each child root, detects its valid partitions, and presents the entire archive as **one unified logical NIFTY dataset**. Single-year queries route with zero overhead to the exact root, while cross-year queries fan out and merge transparently.
+
+### B. Legacy Single-Root Layout (Fully Backward-Compatible)
+`HISTORICAL_DATA_ROOT` can also point directly to any individual dataset root:
+
+```text
+<HISTORICAL_DATA_ROOT>/ (e.g., /path/to/NIFTY_1MIN_2026)
 ├── _manifest.json              # Dataset catalog, row counts, partition list & SHA256 checksums
 ├── market_data.py              # Reference Polars lazy reader
 ├── README.md                   # Upstream documentation & convention guide
@@ -28,7 +60,6 @@ The historical dataset uses Polars lazy scanning with Hive directory partitionin
 ├── futures/
 │   └── underlying=NIFTY/
 │       ├── futures_1min_2019.parquet
-│       ├── futures_1min_2020.parquet
 │       └── ...
 │       └── futures_1min_2026.parquet # Continuous multi-expiry futures minute bars
 │
@@ -37,8 +68,6 @@ The historical dataset uses Polars lazy scanning with Hive directory partitionin
         └── year=2026/
             ├── month=01/
             │   └── part.parquet      # 1-minute contract bars with pre-computed Greeks & IV
-            ├── month=02/
-            │   └── part.parquet
             └── ...
 ```
 

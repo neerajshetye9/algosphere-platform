@@ -709,3 +709,317 @@ def test_parquet_data_reader_and_replay_integration(synthetic_dataset):
     assert session.current_symbol == "NIFTY"
 
     historical_dataset_service.set_root_override(None)
+
+
+@pytest.fixture(scope="module")
+def multi_year_synthetic_dataset():
+    """
+    Creates a multi-year parent directory containing 3 child dataset roots:
+    - NIFTY_1MIN_2024 (2024-12 data)
+    - NIFTY_1MIN_2025 (2025-01 and 2025-12 data)
+    - NIFTY_1MIN_2026 (2026-01 data)
+    """
+    parent = tempfile.mkdtemp(prefix="multi_year_dataset_")
+    ist = ZoneInfo("Asia/Kolkata")
+
+    def _create_child_root(dirname, year, months_dates):
+        child_dir = os.path.join(parent, dirname)
+        os.makedirs(child_dir, exist_ok=True)
+
+        # 1. Manifest
+        partitions_info = []
+        for m, d_list in months_dates:
+            partitions_info.append({
+                "underlying": "NIFTY",
+                "year": year,
+                "month": m,
+                "path": f"options/underlying=NIFTY/year={year}/month={m:02d}/part.parquet",
+                "rows": len(d_list) * 2,
+                "first_date": d_list[0].isoformat(),
+                "last_date": d_list[-1].isoformat()
+            })
+
+        all_dates = [d for _, d_list in months_dates for d in d_list]
+        m_data = {
+            "name": f"NIFTY_{year}",
+            "underlyings": {
+                "NIFTY": {
+                    "months": len(months_dates),
+                    "rows": len(all_dates) * 2,
+                    "first_date": all_dates[0].isoformat(),
+                    "last_date": all_dates[-1].isoformat()
+                }
+            },
+            "partitions": partitions_info,
+            "files": []
+        }
+        with open(os.path.join(child_dir, "_manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(m_data, f)
+
+        # 2. Spot
+        spot_dir = os.path.join(child_dir, "spot", "underlying=NIFTY")
+        os.makedirs(spot_dir, exist_ok=True)
+        spot_ts = [datetime(d.year, d.month, d.day, 9, 15, tzinfo=ist) for d in all_dates]
+        spot_prices = [20000.0 + (year - 2020) * 1000.0 + idx * 10.0 for idx, _ in enumerate(all_dates)]
+        spot_tbl = pa.Table.from_arrays(
+            [pa.array(spot_ts, type=pa.timestamp("us", tz="Asia/Kolkata")), pa.array(spot_prices, type=pa.float32())],
+            names=["ts", "spot"]
+        )
+        pq.write_table(spot_tbl, os.path.join(spot_dir, "spot_1min.parquet"))
+
+        # 3. Futures
+        fut_dir = os.path.join(child_dir, "futures", "underlying=NIFTY")
+        os.makedirs(fut_dir, exist_ok=True)
+        fut_ts = spot_ts
+        fut_exp = [date(year, 12, 31)] * len(fut_ts)
+        fut_tbl = pa.Table.from_arrays(
+            [
+                pa.array(fut_ts, type=pa.timestamp("us", tz="Asia/Kolkata")),
+                pa.array([f"NIFTY{year % 100}FUT"] * len(fut_ts), type=pa.string()),
+                pa.array(fut_exp, type=pa.date32()),
+                pa.array(spot_prices, type=pa.float32()),
+                pa.array([p + 5.0 for p in spot_prices], type=pa.float32()),
+                pa.array([p - 5.0 for p in spot_prices], type=pa.float32()),
+                pa.array([p + 2.0 for p in spot_prices], type=pa.float32()),
+                pa.array([1000] * len(fut_ts), type=pa.int32()),
+                pa.array([5000] * len(fut_ts), type=pa.int32()),
+            ],
+            names=["ts", "symbol", "expiry", "open", "high", "low", "close", "volume", "oi"]
+        )
+        pq.write_table(fut_tbl, os.path.join(fut_dir, f"futures_1min_{year}.parquet"))
+
+        # 4. Options
+        for m, d_list in months_dates:
+            opt_month_dir = os.path.join(child_dir, "options", "underlying=NIFTY", f"year={year}", f"month={m:02d}")
+            os.makedirs(opt_month_dir, exist_ok=True)
+
+            dates_col, ts_col, sym_col, exp_col, strikes_col, rights_col = [], [], [], [], [], []
+            open_col, high_col, low_col, close_col, vol_col, oi_col = [], [], [], [], [], []
+            spot_col, fwd_col, tte_col, dte_col, iv_col, delta_col = [], [], [], [], [], []
+            gamma_col, vega_col, theta_col, fut_col = [], [], [], []
+
+            for d in d_list:
+                dt_ts = datetime(d.year, d.month, d.day, 15, 10, tzinfo=ist)
+                for right in ["CE", "PE"]:
+                    strike = 24000
+                    exp = date(year, m, 28)
+                    dates_col.append(d)
+                    ts_col.append(dt_ts)
+                    sym_col.append(f"NIFTY{year % 100}{right}")
+                    exp_col.append(exp)
+                    strikes_col.append(strike)
+                    rights_col.append(right)
+                    open_col.append(150.0)
+                    high_col.append(155.0)
+                    low_col.append(145.0)
+                    close_col.append(150.0)
+                    vol_col.append(100)
+                    oi_col.append(1000)
+                    spot_col.append(24000.0)
+                    fwd_col.append(24002.0)
+                    tte_col.append(0.05)
+                    dte_col.append(10)
+                    iv_col.append(0.15)
+                    delta_col.append(0.50 if right == "CE" else -0.50)
+                    gamma_col.append(0.001)
+                    vega_col.append(10.0)
+                    theta_col.append(-8.0)
+                    fut_col.append(24002.0)
+
+            tbl = pa.Table.from_arrays(
+                [
+                    pa.array(dates_col, type=pa.date32()),
+                    pa.array(ts_col, type=pa.timestamp("us", tz="Asia/Kolkata")),
+                    pa.array(sym_col, type=pa.string()),
+                    pa.array(exp_col, type=pa.date32()),
+                    pa.array(strikes_col, type=pa.int32()),
+                    pa.array(rights_col, type=pa.string()),
+                    pa.array(open_col, type=pa.float32()),
+                    pa.array(high_col, type=pa.float32()),
+                    pa.array(low_col, type=pa.float32()),
+                    pa.array(close_col, type=pa.float32()),
+                    pa.array(vol_col, type=pa.int32()),
+                    pa.array(oi_col, type=pa.int32()),
+                    pa.array(spot_col, type=pa.float32()),
+                    pa.array(fwd_col, type=pa.float32()),
+                    pa.array(tte_col, type=pa.float32()),
+                    pa.array(dte_col, type=pa.int16()),
+                    pa.array(iv_col, type=pa.float32()),
+                    pa.array(delta_col, type=pa.float32()),
+                    pa.array(gamma_col, type=pa.float32()),
+                    pa.array(vega_col, type=pa.float32()),
+                    pa.array(theta_col, type=pa.float32()),
+                    pa.array(fut_col, type=pa.float32()),
+                ],
+                names=[
+                    "date", "ts", "symbol", "expiry", "strike", "right",
+                    "open", "high", "low", "close", "volume", "oi",
+                    "spot", "forward", "tte", "dte", "iv", "delta", "gamma", "vega", "theta", "fut_price"
+                ]
+            )
+            pq.write_table(tbl, os.path.join(opt_month_dir, "part.parquet"))
+
+    _create_child_root("NIFTY_1MIN_2024", 2024, [(12, [date(2024, 12, 30), date(2024, 12, 31)])])
+    _create_child_root("NIFTY_1MIN_2025", 2025, [
+        (1, [date(2025, 1, 1), date(2025, 1, 2)]),
+        (12, [date(2025, 12, 30), date(2025, 12, 31)])
+    ])
+    _create_child_root("NIFTY_1MIN_2026", 2026, [(1, [date(2026, 1, 1), date(2026, 1, 2)])])
+
+    yield parent
+    shutil.rmtree(parent, ignore_errors=True)
+
+
+def test_multi_year_discovery_and_summary(multi_year_synthetic_dataset):
+    disc = DatasetDiscovery(multi_year_synthetic_dataset)
+    assert disc.is_multi_root is True
+    assert len(disc.discovered_roots) == 3
+
+    underlyings = disc.discover_underlyings()
+    assert underlyings == ["NIFTY"]
+
+    summary = disc.get_summary("NIFTY")
+    assert summary.discovered_roots_count == 3
+    assert len(summary.child_roots) == 3
+    assert summary.months_here == 4  # 2024-12, 2025-01, 2025-12, 2026-01
+    assert summary.has_spot is True
+    assert summary.has_futures is True
+    assert summary.has_options is True
+    assert summary.first_date == "2024-12-30"
+    assert summary.last_date == "2026-01-02"
+
+
+def test_multi_year_single_year_routing(multi_year_synthetic_dataset):
+    disc = DatasetDiscovery(multi_year_synthetic_dataset)
+    r24 = disc.get_root_for_year("NIFTY", 2024)
+    r25 = disc.get_root_for_year("NIFTY", 2025)
+    r26 = disc.get_root_for_year("NIFTY", 2026)
+
+    assert r24 is not None and "2024" in r24.name
+    assert r25 is not None and "2025" in r25.name
+    assert r26 is not None and "2026" in r26.name
+
+
+def test_multi_year_cross_year_spot_and_futures(multi_year_synthetic_dataset):
+    historical_dataset_service.set_root_override(multi_year_synthetic_dataset)
+
+    # Spot query spanning 2024-12-30 to 2025-01-02
+    points = historical_dataset_service.get_spot_points(
+        underlying="NIFTY",
+        start_date="2024-12-30",
+        end_date="2025-01-02"
+    )
+    assert len(points) == 4  # 2 in 2024, 2 in 2025
+    timestamps = [p.timestamp[:10] for p in points]
+    assert timestamps == ["2024-12-30", "2024-12-31", "2025-01-01", "2025-01-02"]
+
+    # Futures bars across all years
+    expiries = historical_dataset_service.get_futures_reader("NIFTY").get_expiries()
+    assert len(expiries) == 3  # 2024-12-31, 2025-12-31, 2026-12-31
+
+    # Futures bars across 2024-12-30 to 2025-01-02 (within MAX_DATE_WINDOW_DAYS)
+    bars = historical_dataset_service.get_futures_bars(
+        underlying="NIFTY",
+        start_date="2024-12-30",
+        end_date="2025-01-02"
+    )
+    assert len(bars) == 4  # 2 from 2024, 2 from 2025
+
+    # Reader directly without date window constraint
+    all_bars = historical_dataset_service.get_futures_reader("NIFTY").load_futures(
+        start_date="2024-12-30",
+        end_date="2026-01-02",
+        limit=None
+    )
+    assert len(all_bars) == 8  # 2 + 4 + 2
+
+    historical_dataset_service.set_root_override(None)
+
+
+def test_multi_year_cross_year_contract_bars(multi_year_synthetic_dataset):
+    historical_dataset_service.set_root_override(multi_year_synthetic_dataset)
+
+    # Cross-year query across 2024-12-30 to 2025-01-02 for strike 24000 CE
+    bars = historical_dataset_service.get_option_contract_range(
+        underlying="NIFTY",
+        expiry="2024-12-28",
+        strike=24000.0,
+        right="CE",
+        start_date="2024-12-30",
+        end_date="2024-12-31"
+    )
+    assert len(bars) == 2
+    assert bars[0].date == "2024-12-30"
+    assert bars[1].date == "2024-12-31"
+
+    # Single date query in 2026
+    bars_26 = historical_dataset_service.get_option_contract(
+        underlying="NIFTY",
+        query_date="2026-01-01",
+        expiry="2026-01-28",
+        strike=24000.0,
+        right="CE"
+    )
+    assert len(bars_26) == 1
+    assert bars_26[0].date == "2026-01-01"
+
+    historical_dataset_service.set_root_override(None)
+
+
+def test_multi_year_streaming_iterators(multi_year_synthetic_dataset):
+    historical_dataset_service.set_root_override(multi_year_synthetic_dataset)
+
+    # Spot streaming iterator (8 total points across the 3 roots)
+    batches = list(historical_dataset_service.iter_spot_points(
+        underlying="NIFTY",
+        start_date="2024-12-30",
+        end_date="2026-01-02",
+        batch_size=2
+    ))
+    assert len(batches) == 4  # 8 total points divided into batches of 2
+    assert sum(len(b) for b in batches) == 8
+
+    # Candles streaming iterator
+    candle_batches = list(historical_dataset_service.iter_spot_candles(
+        underlying="NIFTY",
+        start_date="2024-12-30",
+        end_date="2026-01-02",
+        timeframe="1m",
+        batch_size=4
+    ))
+    assert len(candle_batches) == 2
+    assert sum(len(b) for b in candle_batches) == 8
+
+    historical_dataset_service.set_root_override(None)
+
+
+def test_multi_year_validation_independent_child_reports(multi_year_synthetic_dataset):
+    validator = DatasetValidator(multi_year_synthetic_dataset)
+    report = validator.validate_underlying("NIFTY")
+
+    assert report.all_passed is True
+    assert report.discovered_roots_count == 3
+    assert len(report.child_reports) == 3
+    assert all(cr.all_passed for cr in report.child_reports)
+    assert all(cr.overall_status == "valid" for cr in report.child_reports)
+
+
+def test_multi_year_partition_conflict_detection(multi_year_synthetic_dataset):
+    disc = DatasetDiscovery(multi_year_synthetic_dataset)
+    conflicts = disc.detect_conflicts("NIFTY")
+    assert len(conflicts) == 0
+
+
+def test_single_root_backward_compatibility(multi_year_synthetic_dataset):
+    child_2026 = os.path.join(multi_year_synthetic_dataset, "NIFTY_1MIN_2026")
+    disc = DatasetDiscovery(child_2026)
+
+    assert disc.is_multi_root is False
+    assert len(disc.discovered_roots) == 1
+    assert disc.discovered_roots[0].name == "NIFTY_1MIN_2026"
+
+    validator = DatasetValidator(child_2026)
+    report = validator.validate_underlying("NIFTY")
+    assert report.all_passed is True
+    assert report.discovered_roots_count == 1
+

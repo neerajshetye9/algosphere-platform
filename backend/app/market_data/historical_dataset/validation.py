@@ -1,22 +1,35 @@
 import os
 import glob
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Union, Tuple
 import polars as pl
 from backend.app.market_data.historical_dataset.schemas import (
     ValidationCheckResult,
     ValidationSkippedCheck,
+    ChildRootValidationReport,
     DatasetValidationReport
 )
 from backend.app.market_data.historical_dataset.manifest import ManifestManager
+from backend.app.market_data.historical_dataset.discovery import DatasetDiscovery, DatasetRoot
 
 GREEKS = ("iv", "delta", "gamma", "vega", "theta")
 
 class DatasetValidator:
-    def __init__(self, root: str):
-        self.root = root
-        self.manifest = ManifestManager(root)
+    def __init__(self, root: Union[str, DatasetDiscovery], discovery: Optional[DatasetDiscovery] = None):
+        if isinstance(root, DatasetDiscovery):
+            self.discovery = root
+            self.root = self.discovery.root
+        else:
+            self.root = os.path.abspath(root)
+            self.discovery = discovery or DatasetDiscovery(self.root)
 
-    def validate_underlying(self, underlying: str, check_checksums: bool = False) -> DatasetValidationReport:
+        self.manifest = ManifestManager(self.root)
+
+    def _validate_root(
+        self,
+        r: DatasetRoot,
+        underlying: str,
+        check_checksums: bool = False
+    ) -> Tuple[DatasetValidationReport, ChildRootValidationReport]:
         u = underlying.upper()
         checks: List[ValidationCheckResult] = []
         checks_skipped: List[ValidationSkippedCheck] = []
@@ -27,34 +40,33 @@ class DatasetValidator:
         iv_solved_pct: Optional[float] = None
 
         # 1. Structural Manifest Validation
-        if not self.manifest.is_present:
+        if not r.manifest.is_present:
             checks.append(ValidationCheckResult(
                 name="manifest_structure",
                 passed=False,
-                message=f"Manifest unavailable: {self.manifest.load_error or 'Missing _manifest.json'}"
+                message=f"Manifest unavailable in {r.name}: {r.manifest.load_error or 'Missing _manifest.json'}"
             ))
-            warnings.append("Operating without manifest metadata; file completeness cannot be verified against upstream catalog.")
+            warnings.append(f"Root '{r.name}' operating without manifest metadata; file completeness cannot be verified against upstream catalog.")
         else:
-            is_valid, struct_errors = self.manifest.validate_structure()
+            is_valid, struct_errors = r.manifest.validate_structure()
             checks.append(ValidationCheckResult(
                 name="manifest_structure",
                 passed=is_valid,
-                message="Manifest structure is valid" if is_valid else f"Manifest errors: {'; '.join(struct_errors)}",
+                message=f"Manifest structure in {r.name} is valid" if is_valid else f"Manifest errors in {r.name}: {'; '.join(struct_errors)}",
                 details={"errors": struct_errors} if struct_errors else None
             ))
 
         # 2. File Verification against Manifest
-        if self.manifest.is_present:
-            expected_files = self.manifest.get_files_for_underlying(u)
+        if r.manifest.is_present:
+            expected_files = r.manifest.get_files_for_underlying(u)
             if not expected_files:
-                # Fallback: check partitions in manifest
-                for p in self.manifest.data.get("partitions", []):
+                for p in r.manifest.data.get("partitions", []):
                     if p.get("underlying", "").upper() == u:
                         expected_files.append({"path": p.get("path"), "bytes": p.get("bytes")})
 
             for rec in expected_files:
                 rel = rec.get("path", "").replace("\\", "/")
-                res = self.manifest.verify_file(rel)
+                res = r.manifest.verify_file(rel)
                 status = res.get("status")
                 if status == "missing":
                     missing_files.append(rel)
@@ -65,7 +77,7 @@ class DatasetValidator:
                 checks.append(ValidationCheckResult(
                     name="file_integrity",
                     passed=False,
-                    message=f"{len(corrupt_files)} file(s) failed size/checksum integrity checks",
+                    message=f"{len(corrupt_files)} file(s) in {r.name} failed size/checksum integrity checks",
                     details={"corrupt_files": corrupt_files}
                 ))
             elif expected_files:
@@ -73,21 +85,20 @@ class DatasetValidator:
                 checks.append(ValidationCheckResult(
                     name="file_integrity",
                     passed=True,
-                    message=f"{checked_count} file(s) verified intact ({len(missing_files)} missing from full catalog)"
+                    message=f"{checked_count} file(s) in {r.name} verified intact ({len(missing_files)} missing from catalog)"
                 ))
 
         # 3. Partition Discovery on Disk
-        opt_dir = os.path.join(self.root, "options", f"underlying={u}")
-        opt_glob = os.path.join(opt_dir, "year=*", "month=*", "part.parquet")
+        opt_glob = r.get_options_glob(u)
         files_on_disk = sorted(glob.glob(opt_glob))
 
         if not files_on_disk:
             checks.append(ValidationCheckResult(
                 name="options_files_present",
                 passed=False,
-                message=f"No options partitions found for {u} under {opt_dir}"
+                message=f"No options partitions found for {u} in {r.name} under {r.root_path}"
             ))
-            return DatasetValidationReport(
+            report = DatasetValidationReport(
                 underlying=u,
                 overall_status="invalid",
                 all_passed=False,
@@ -96,22 +107,36 @@ class DatasetValidator:
                 missing_files=missing_files,
                 corrupt_files=corrupt_files,
                 warnings=warnings,
-                summary="Validation failed: missing options data"
+                summary=f"Validation failed for {r.name}: missing options data"
             )
+            child_rep = ChildRootValidationReport(
+                root_name=r.name,
+                root_path=r.root_path,
+                overall_status="invalid",
+                all_passed=False,
+                checks=checks,
+                checks_skipped=checks_skipped,
+                missing_files=missing_files,
+                corrupt_files=corrupt_files,
+                total_rows=None,
+                iv_solved_pct=None,
+                summary=f"Validation failed for {r.name}: missing options data"
+            )
+            return report, child_rep
 
         checks.append(ValidationCheckResult(
             name="options_files_present",
             passed=True,
-            message=f"Found {len(files_on_disk)} monthly partition files on disk"
+            message=f"Found {len(files_on_disk)} monthly partition files on disk in {r.name}"
         ))
 
-        # 4. Parquet Schema & Content Sanity Checks (matching verify.py)
+        # 4. Parquet Schema & Content Sanity Checks
         try:
             lf = pl.scan_parquet(opt_glob, hive_partitioning=True)
             schema = lf.collect_schema()
             col_names = set(schema.names())
 
-            # Check 4A: ATM Delta Sanity (ATM |delta| in [0.42, 0.58])
+            # Check 4A: ATM Delta Sanity
             if {"strike", "forward", "dte", "delta"} <= col_names:
                 atm = lf.filter(
                     (pl.col("strike") / pl.col("forward")).is_between(0.99, 1.01)
@@ -127,19 +152,18 @@ class DatasetValidator:
                 n = agg["n"][0]
                 if n > 0 and agg["abs_delta"][0] is not None:
                     abs_delta = float(agg["abs_delta"][0])
-                    # verify.py specifies 0.42 <= ad <= 0.58
                     passed_delta = 0.42 <= abs_delta <= 0.58
                     checks.append(ValidationCheckResult(
                         name="atm_delta_sanity",
                         passed=passed_delta,
-                        message=f"ATM |delta| = {abs_delta:.4f} (target ~ 0.50, valid range 0.42-0.58)",
+                        message=f"{r.name}: ATM |delta| = {abs_delta:.4f} (target ~ 0.50, valid range 0.42-0.58)",
                         details={"abs_delta": abs_delta, "atm_rows": n}
                     ))
                 else:
                     checks.append(ValidationCheckResult(
                         name="atm_delta_sanity",
                         passed=False,
-                        message="No valid ATM observations found to check delta"
+                        message=f"{r.name}: No valid ATM observations found to check delta"
                     ))
             else:
                 checks_skipped.append(ValidationSkippedCheck(
@@ -147,7 +171,7 @@ class DatasetValidator:
                     reason="Required columns (strike, forward, dte, delta) not present in schema"
                 ))
 
-            # Check 4B: All Aggregates in a single lazy pass (tot, solved, fut_basis, NaNs)
+            # Check 4B: Aggregates
             exprs = [
                 pl.len().alias("tot"),
                 pl.col("iv").is_not_null().sum().alias("solved") if "iv" in col_names else pl.lit(0).alias("solved"),
@@ -186,7 +210,7 @@ class DatasetValidator:
                 checks.append(ValidationCheckResult(
                     name="iv_solver_coverage",
                     passed=passed_iv,
-                    message=f"IV solved coverage: {coverage:.2f}% (minimum threshold >= 85.0%)",
+                    message=f"{r.name}: IV solved coverage: {coverage:.2f}% (minimum threshold >= 85.0%)",
                     details={"solved_rows": solved, "total_rows": tot, "coverage_pct": coverage}
                 ))
             else:
@@ -195,14 +219,14 @@ class DatasetValidator:
                     reason="Column 'iv' not present or dataset empty"
                 ))
 
-            # Futures Basis Sanity (verify.py specifies abs(median) <= 25)
+            # Futures Basis Sanity (abs(med) <= 25)
             if has_fut and fb_n > 0 and fb_med is not None:
                 med_val = float(fb_med)
                 passed_fb = abs(med_val) <= 25.0
                 checks.append(ValidationCheckResult(
                     name="futures_basis_sanity",
                     passed=passed_fb,
-                    message=f"fut_basis median = {med_val:+.2f} pts (target ~ 0, max allowed ±25.0 pts)",
+                    message=f"{r.name}: fut_basis median = {med_val:+.2f} pts (target ~ 0, max allowed ±25.0 pts)",
                     details={"median_basis": med_val, "rows_with_futures": fb_n}
                 ))
             else:
@@ -211,13 +235,13 @@ class DatasetValidator:
                     reason="No futures price observations found in dataset slice"
                 ))
 
-            # No NaNs in Greeks (unsolved Greeks must be NULL)
+            # No NaNs in Greeks
             nan_counts = {c: int(summary_row[f"nan_{c}"]) for c in GREEKS if f"nan_{c}" in summary_row}
             total_nans = sum(nan_counts.values())
             checks.append(ValidationCheckResult(
                 name="no_nans_in_greeks",
                 passed=(total_nans == 0),
-                message=f"Total NaNs across Greeks: {total_nans} (unsolved Greeks are correctly represented as NULL)",
+                message=f"{r.name}: Total NaNs across Greeks: {total_nans} (unsolved Greeks correctly NULL)",
                 details={"nan_counts": nan_counts}
             ))
 
@@ -225,22 +249,35 @@ class DatasetValidator:
             checks.append(ValidationCheckResult(
                 name="parquet_read_error",
                 passed=False,
-                message=f"Error inspecting Parquet partitions: {e}"
+                message=f"{r.name}: Error inspecting Parquet partitions: {e}"
             ))
 
-        # Overall Status Determination
         all_passed = (len(corrupt_files) == 0 and all(c.passed for c in checks))
         if not all_passed:
             overall_status = "invalid"
-            summary_msg = "Validation failed: one or more checks or files are invalid."
+            summary_msg = f"{r.name}: Validation failed on one or more checks or files."
         elif missing_files:
             overall_status = "partial"
-            summary_msg = f"Validation passed (partial download: {len(missing_files)} file(s) missing from full catalog, present files are intact and valid)."
+            summary_msg = f"{r.name}: Validation passed (partial catalog: {len(missing_files)} file(s) missing)."
         else:
             overall_status = "valid"
-            summary_msg = "All checks passed successfully. Complete dataset verified."
+            summary_msg = f"{r.name}: All checks passed successfully. Complete dataset verified."
 
-        return DatasetValidationReport(
+        child_rep = ChildRootValidationReport(
+            root_name=r.name,
+            root_path=r.root_path,
+            overall_status=overall_status,
+            all_passed=all_passed,
+            checks=checks,
+            checks_skipped=checks_skipped,
+            missing_files=missing_files,
+            corrupt_files=corrupt_files,
+            total_rows=total_rows,
+            iv_solved_pct=iv_solved_pct,
+            summary=summary_msg
+        )
+
+        report = DatasetValidationReport(
             underlying=u,
             overall_status=overall_status,
             all_passed=all_passed,
@@ -251,5 +288,96 @@ class DatasetValidator:
             warnings=warnings,
             total_rows=total_rows,
             iv_solved_pct=iv_solved_pct,
-            summary=summary_msg
+            summary=summary_msg,
+            discovered_roots_count=1,
+            child_reports=[child_rep]
+        )
+        return report, child_rep
+
+    def validate_underlying(self, underlying: str, check_checksums: bool = False) -> DatasetValidationReport:
+        u = underlying.upper()
+
+        roots = self.discovery.get_roots_for_underlying(u)
+        if not roots:
+            roots = self.discovery.discovered_roots
+
+        if not roots:
+            # Fallback to single root
+            r = DatasetRoot(self.root)
+            rep, _ = self._validate_root(r, u, check_checksums=check_checksums)
+            return rep
+
+        if not self.discovery.is_multi_root and len(roots) == 1:
+            # Single root layout
+            rep, _ = self._validate_root(roots[0], u, check_checksums=check_checksums)
+            return rep
+
+        # Multi-root layout: validate each child root independently against its own manifest
+        child_reports: List[ChildRootValidationReport] = []
+        all_checks: List[ValidationCheckResult] = []
+        all_skipped: List[ValidationSkippedCheck] = []
+        all_missing: List[str] = []
+        all_corrupt: List[str] = []
+        all_warnings: List[str] = []
+
+        total_rows_sum = 0
+        weighted_iv_sum = 0.0
+        total_rows_with_iv = 0
+
+        # Partition conflict check across child roots
+        conflicts = self.discovery.detect_conflicts(u)
+        conflict_check_passed = (len(conflicts) == 0)
+        all_checks.append(ValidationCheckResult(
+            name="partition_conflict_check",
+            passed=conflict_check_passed,
+            message="No partition conflicts detected across roots" if conflict_check_passed else f"Conflicts: {'; '.join(conflicts)}",
+            details={"conflicts": conflicts} if conflicts else None
+        ))
+
+        for r in roots:
+            detail_rep, child_rep = self._validate_root(r, u, check_checksums=check_checksums)
+            child_reports.append(child_rep)
+            all_checks.extend(detail_rep.checks)
+            all_skipped.extend(detail_rep.checks_skipped)
+            all_missing.extend([f"{r.name}/{p}" for p in detail_rep.missing_files])
+            all_corrupt.extend([f"{r.name}/{p}" for p in detail_rep.corrupt_files])
+            all_warnings.extend(detail_rep.warnings)
+
+            if detail_rep.total_rows:
+                total_rows_sum += detail_rep.total_rows
+                if detail_rep.iv_solved_pct is not None:
+                    weighted_iv_sum += detail_rep.iv_solved_pct * detail_rep.total_rows
+                    total_rows_with_iv += detail_rep.total_rows
+
+        iv_solved_pct = round(weighted_iv_sum / total_rows_with_iv, 2) if total_rows_with_iv > 0 else None
+        total_rows = total_rows_sum if total_rows_sum > 0 else None
+
+        all_passed = conflict_check_passed and all(cr.all_passed for cr in child_reports)
+        any_invalid = (not conflict_check_passed) or any(cr.overall_status == "invalid" for cr in child_reports)
+        any_partial = any(cr.overall_status == "partial" for cr in child_reports)
+
+        if any_invalid:
+            overall_status = "invalid"
+            summary_msg = f"Multi-root validation failed across {len(child_reports)} discovered roots."
+        elif any_partial:
+            overall_status = "partial"
+            summary_msg = f"Multi-root validation passed with partial catalog across {len(child_reports)} discovered roots."
+        else:
+            overall_status = "valid"
+            summary_msg = f"All checks passed successfully across {len(child_reports)} discovered roots. Complete multi-year dataset verified."
+
+        return DatasetValidationReport(
+            underlying=u,
+            overall_status=overall_status,
+            all_passed=all_passed,
+            checks=all_checks,
+            checks_skipped=all_skipped,
+            missing_files=all_missing,
+            corrupt_files=all_corrupt,
+            warnings=all_warnings,
+            total_rows=total_rows,
+            iv_solved_pct=iv_solved_pct,
+            summary=summary_msg,
+            discovered_roots_count=len(child_reports),
+            child_reports=child_reports
         )

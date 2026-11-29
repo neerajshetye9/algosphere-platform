@@ -1,8 +1,7 @@
 import os
 import glob
-from typing import List, Optional, Tuple, Dict, Any
+from typing import List, Optional, Tuple, Dict, Any, Union, Iterator
 from datetime import datetime, date
-from functools import lru_cache
 import polars as pl
 from backend.app.market_data.historical_dataset.schemas import (
     OptionContractBar,
@@ -12,6 +11,7 @@ from backend.app.market_data.historical_dataset.schemas import (
     ExpiryDepthItem,
     Greeks
 )
+from backend.app.market_data.historical_dataset.discovery import DatasetDiscovery, DatasetRoot
 
 DERIVED = {
     "moneyness": (("strike", "forward"), lambda: pl.col("strike") / pl.col("forward")),
@@ -29,21 +29,73 @@ def _with_derived(lf: pl.LazyFrame) -> pl.LazyFrame:
     return lf.with_columns(add) if add else lf
 
 class HistoricalOptionsReader:
-    def __init__(self, root: str, underlying: str = "NIFTY"):
-        self.root = root
+    def __init__(
+        self,
+        root: Union[str, DatasetDiscovery],
+        underlying: str = "NIFTY",
+        discovery: Optional[DatasetDiscovery] = None
+    ):
+        if isinstance(root, DatasetDiscovery):
+            self.discovery = root
+            self.root = self.discovery.root
+        else:
+            self.root = os.path.abspath(root)
+            self.discovery = discovery or DatasetDiscovery(self.root)
+
         self.underlying = underlying.upper()
-        self.opt_dir = os.path.join(root, "options", f"underlying={self.underlying}")
+        self.opt_dir = os.path.join(self.root, "options", f"underlying={self.underlying}")
         self.opt_glob = os.path.join(self.opt_dir, "year=*", "month=*", "part.parquet")
+
+    def _get_options_files(self) -> List[str]:
+        """Resolves all part.parquet files across discovered roots."""
+        files = []
+        matching_roots = self.discovery.get_roots_for_underlying(self.underlying)
+        for r in matching_roots:
+            files.extend(glob.glob(r.get_options_glob(self.underlying)))
+        if not files:
+            files.extend(glob.glob(self.opt_glob))
+        return sorted(files)
 
     @property
     def is_available(self) -> bool:
-        return len(glob.glob(self.opt_glob)) > 0
+        return len(self._get_options_files()) > 0
 
     def lazy_scan(self) -> pl.LazyFrame:
-        """Whole-underlying lazy scan with Hive partitioning pruning."""
-        return _with_derived(pl.scan_parquet(self.opt_glob, hive_partitioning=True))
+        """Whole-underlying lazy scan across all discovered roots with Hive partitioning pruning."""
+        files = self._get_options_files()
+        if not files:
+            return pl.LazyFrame()
+        return _with_derived(pl.scan_parquet(files, hive_partitioning=True))
+
+    def _month_file(self, d: date) -> Optional[str]:
+        """Resolves exact partition file for the given date's year and month."""
+        root = self.discovery.get_root_for_year(self.underlying, d.year)
+        if root:
+            p = os.path.join(
+                root.root_path,
+                "options",
+                f"underlying={self.underlying}",
+                f"year={d.year}",
+                f"month={d.month:02d}",
+                "part.parquet"
+            )
+            if os.path.exists(p):
+                return p
+
+        # Fallback to direct path
+        p = os.path.join(
+            self.opt_dir,
+            f"year={d.year}",
+            f"month={d.month:02d}",
+            "part.parquet"
+        )
+        return p if os.path.exists(p) else None
 
     def _month_glob(self, d: date) -> str:
+        """Compatibility helper returning file path or pattern."""
+        mf = self._month_file(d)
+        if mf:
+            return mf
         return os.path.join(
             self.opt_dir,
             f"year={d.year}",
@@ -53,10 +105,11 @@ class HistoricalOptionsReader:
 
     # ---------------------------------------------------------------- Discovery / Index
     def get_trading_days(self) -> List[date]:
-        if not self.is_available:
+        files = self._get_options_files()
+        if not files:
             return []
         days = (
-            pl.scan_parquet(self.opt_glob)
+            pl.scan_parquet(files)
             .select("date")
             .unique()
             .collect()
@@ -67,10 +120,11 @@ class HistoricalOptionsReader:
         return days
 
     def get_expiries(self) -> List[date]:
-        if not self.is_available:
+        files = self._get_options_files()
+        if not files:
             return []
         e = (
-            pl.scan_parquet(self.opt_glob)
+            pl.scan_parquet(files)
             .select("expiry")
             .unique()
             .collect()
@@ -90,10 +144,10 @@ class HistoricalOptionsReader:
         return sorted(per.values())
 
     def get_strikes(self, d: date, expiry: Optional[date] = None) -> List[float]:
-        g = self._month_glob(d)
-        if not glob.glob(g):
+        mf = self._month_file(d)
+        if not mf or not os.path.exists(mf):
             return []
-        q = pl.scan_parquet(g).filter(pl.col("date") == d)
+        q = pl.scan_parquet(mf).filter(pl.col("date") == d)
         if expiry is not None:
             q = q.filter(pl.col("expiry") == expiry)
         res = q.select("strike").unique().collect().get_column("strike").sort().to_list()
@@ -109,12 +163,12 @@ class HistoricalOptionsReader:
         limit: Optional[int] = 500,
         offset: int = 0
     ) -> List[OptionContractBar]:
-        g = self._month_glob(d)
-        if not glob.glob(g):
+        mf = self._month_file(d)
+        if not mf or not os.path.exists(mf):
             return []
-        
+
         q = (
-            pl.scan_parquet(g)
+            pl.scan_parquet(mf)
             .filter(
                 (pl.col("date") == d)
                 & (pl.col("expiry") == expiry)
@@ -132,6 +186,92 @@ class HistoricalOptionsReader:
         if df.is_empty():
             return []
 
+        return self._rows_to_bars(df)
+
+    def get_contract_bars_range(
+        self,
+        expiry: date,
+        strike: float,
+        right: str,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        limit: Optional[int] = 500,
+        offset: int = 0
+    ) -> List[OptionContractBar]:
+        """Queries contract bars across an arbitrary date range, spanning multiple roots/partitions seamlessly."""
+        # Find all relevant monthly partition files across roots
+        matching_roots = self.discovery.get_roots_for_date_range(self.underlying, start_date, end_date)
+        candidate_files = []
+        for r in matching_roots:
+            for y, m in r.discover_partitions(self.underlying):
+                # Check if (y, m) overlaps with start_date and end_date
+                if start_date and (y < start_date.year or (y == start_date.year and m < start_date.month)):
+                    continue
+                if end_date and (y > end_date.year or (y == end_date.year and m > end_date.month)):
+                    continue
+                p = os.path.join(
+                    r.root_path,
+                    "options",
+                    f"underlying={self.underlying}",
+                    f"year={y}",
+                    f"month={m:02d}",
+                    "part.parquet"
+                )
+                if os.path.exists(p):
+                    candidate_files.append(p)
+
+        if not candidate_files:
+            return []
+
+        q = (
+            pl.scan_parquet(candidate_files)
+            .filter(
+                (pl.col("expiry") == expiry)
+                & (pl.col("strike") == strike)
+                & (pl.col("right") == right.upper())
+            )
+        )
+        if start_date:
+            q = q.filter(pl.col("date") >= start_date)
+        if end_date:
+            q = q.filter(pl.col("date") <= end_date)
+
+        q = _with_derived(q).sort("ts")
+        if offset > 0 and limit:
+            q = q.slice(offset, limit)
+        elif limit and limit > 0:
+            q = q.head(limit)
+
+        df = q.collect()
+        if df.is_empty():
+            return []
+
+        return self._rows_to_bars(df)
+
+    def iter_contract_bars(
+        self,
+        expiry: date,
+        strike: float,
+        right: str,
+        start_date: Optional[date] = None,
+        end_date: Optional[date] = None,
+        batch_size: int = 5000
+    ) -> Iterator[List[OptionContractBar]]:
+        """Streaming batch generator for option contract bars."""
+        bars = self.get_contract_bars_range(
+            expiry=expiry,
+            strike=strike,
+            right=right,
+            start_date=start_date,
+            end_date=end_date,
+            limit=None,
+            offset=0
+        )
+        total = len(bars)
+        for i in range(0, total, batch_size):
+            yield bars[i:i + batch_size]
+
+    def _rows_to_bars(self, df: pl.DataFrame) -> List[OptionContractBar]:
         bars: List[OptionContractBar] = []
         for row in df.iter_rows(named=True):
             ts_val = row["ts"]
@@ -141,7 +281,6 @@ class HistoricalOptionsReader:
             exp_val = row["expiry"]
             exp_str = exp_val.isoformat() if hasattr(exp_val, "isoformat") else str(exp_val)
 
-            # Build Greeks, ensuring nulls/NaNs are handled cleanly
             def clean_float(val):
                 if val is None:
                     return None
@@ -195,8 +334,8 @@ class HistoricalOptionsReader:
         at_time: str = "15:10"
     ) -> OptionChainResponse:
         hh, mm = (int(x) for x in at_time.split(":"))
-        g = self._month_glob(d)
-        if not glob.glob(g):
+        mf = self._month_file(d)
+        if not mf or not os.path.exists(mf):
             return OptionChainResponse(
                 underlying=self.underlying,
                 date=d.isoformat(),
@@ -207,7 +346,7 @@ class HistoricalOptionsReader:
             )
 
         q = (
-            pl.scan_parquet(g)
+            pl.scan_parquet(mf)
             .filter((pl.col("date") == d) & (pl.col("expiry") == expiry))
             .filter((pl.col("ts").dt.hour() == hh) & (pl.col("ts").dt.minute() == mm))
         )
@@ -291,12 +430,12 @@ class HistoricalOptionsReader:
         If both_legs=True, requires both CE and PE to be listed.
         """
         hh, mm = (int(x) for x in at_time.split(":"))
-        g = self._month_glob(d)
-        if not glob.glob(g):
+        mf = self._month_file(d)
+        if not mf or not os.path.exists(mf):
             return None
 
         q = (
-            pl.scan_parquet(g)
+            pl.scan_parquet(mf)
             .filter((pl.col("date") == d) & (pl.col("expiry") == expiry))
             .filter((pl.col("ts").dt.hour() == hh) & (pl.col("ts").dt.minute() == mm))
         )
@@ -336,12 +475,12 @@ class HistoricalOptionsReader:
         """
         Constructs CE + PE straddle joined strictly on timestamp (ts).
         """
-        g = self._month_glob(d)
-        if not glob.glob(g):
+        mf = self._month_file(d)
+        if not mf or not os.path.exists(mf):
             return []
 
         q = (
-            pl.scan_parquet(g)
+            pl.scan_parquet(mf)
             .filter(
                 (pl.col("date") == d)
                 & (pl.col("expiry") == expiry)
@@ -412,11 +551,11 @@ class HistoricalOptionsReader:
 
     # ---------------------------------------------------------------- Expiry Depth
     def get_expiry_depth(self, d: date) -> List[ExpiryDepthItem]:
-        g = self._month_glob(d)
-        if not glob.glob(g):
+        mf = self._month_file(d)
+        if not mf or not os.path.exists(mf):
             return []
 
-        df = pl.scan_parquet(g).filter(pl.col("date") == d).collect()
+        df = pl.scan_parquet(mf).filter(pl.col("date") == d).collect()
         if df.is_empty():
             return []
 

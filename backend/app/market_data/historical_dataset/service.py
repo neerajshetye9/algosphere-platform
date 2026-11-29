@@ -1,5 +1,5 @@
 import os
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Iterator
 from datetime import datetime, date
 from backend.app.market_data.historical_dataset.config import get_dataset_root, is_dataset_configured
 from backend.app.market_data.historical_dataset.discovery import DatasetDiscovery
@@ -84,7 +84,7 @@ class HistoricalDatasetService:
             status="ready",
             dataset_root_configured=True,
             underlyings=summaries,
-            message=f"Found {len(summaries)} historical underlying dataset(s)."
+            message=f"Found {len(summaries)} historical underlying dataset(s) across {len(discovery.discovered_roots)} root(s)."
         )
 
     def validate_dataset(self, underlying: str = "NIFTY", check_checksums: bool = False) -> DatasetValidationReport:
@@ -100,7 +100,8 @@ class HistoricalDatasetService:
             raise FileNotFoundError("Dataset root not configured.")
         key = ("spot", underlying.upper())
         if key not in self._cached_readers:
-            self._cached_readers[key] = HistoricalSpotReader(root, underlying=underlying)
+            discovery = self.get_discovery()
+            self._cached_readers[key] = HistoricalSpotReader(root, underlying=underlying, discovery=discovery)
         return self._cached_readers[key]
 
     def get_futures_reader(self, underlying: str = "NIFTY") -> HistoricalFuturesReader:
@@ -109,7 +110,8 @@ class HistoricalDatasetService:
             raise FileNotFoundError("Dataset root not configured.")
         key = ("futures", underlying.upper())
         if key not in self._cached_readers:
-            self._cached_readers[key] = HistoricalFuturesReader(root, underlying=underlying)
+            discovery = self.get_discovery()
+            self._cached_readers[key] = HistoricalFuturesReader(root, underlying=underlying, discovery=discovery)
         return self._cached_readers[key]
 
     def get_options_reader(self, underlying: str = "NIFTY") -> HistoricalOptionsReader:
@@ -118,7 +120,8 @@ class HistoricalDatasetService:
             raise FileNotFoundError("Dataset root not configured.")
         key = ("options", underlying.upper())
         if key not in self._cached_readers:
-            self._cached_readers[key] = HistoricalOptionsReader(root, underlying=underlying)
+            discovery = self.get_discovery()
+            self._cached_readers[key] = HistoricalOptionsReader(root, underlying=underlying, discovery=discovery)
         return self._cached_readers[key]
 
     def get_spot_points(
@@ -136,6 +139,20 @@ class HistoricalDatasetService:
             end_date=end_date,
             limit=min(limit, 5000),
             offset=offset
+        )
+
+    def iter_spot_points(
+        self,
+        underlying: str = "NIFTY",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        batch_size: int = 5000
+    ) -> Iterator[List[SpotPointItem]]:
+        reader = self.get_spot_reader(underlying)
+        return reader.iter_points(
+            start_date=start_date,
+            end_date=end_date,
+            batch_size=batch_size
         )
 
     def get_spot_candles(
@@ -157,6 +174,22 @@ class HistoricalDatasetService:
             offset=offset
         )
 
+    def iter_spot_candles(
+        self,
+        underlying: str = "NIFTY",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        timeframe: str = "1m",
+        batch_size: int = 5000
+    ) -> Iterator[List[Candle]]:
+        reader = self.get_spot_reader(underlying)
+        return reader.iter_candles(
+            start_date=start_date,
+            end_date=end_date,
+            timeframe=timeframe,
+            batch_size=batch_size
+        )
+
     def get_futures_bars(
         self,
         underlying: str = "NIFTY",
@@ -175,6 +208,23 @@ class HistoricalDatasetService:
             end_date=end_date,
             limit=min(limit, 5000),
             offset=offset
+        )
+
+    def iter_futures_bars(
+        self,
+        underlying: str = "NIFTY",
+        expiry: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        batch_size: int = 5000
+    ) -> Iterator[List[FuturesBarItem]]:
+        reader = self.get_futures_reader(underlying)
+        exp_date = datetime.strptime(expiry[:10], "%Y-%m-%d").date() if expiry else None
+        return reader.iter_futures(
+            expiry=exp_date,
+            start_date=start_date,
+            end_date=end_date,
+            batch_size=batch_size
         )
 
     def get_option_expiries(self, underlying: str = "NIFTY", monthly_only: bool = False) -> List[str]:
@@ -214,6 +264,55 @@ class HistoricalDatasetService:
         d = datetime.strptime(query_date[:10], "%Y-%m-%d").date()
         exp = datetime.strptime(expiry[:10], "%Y-%m-%d").date()
         return reader.get_contract_bars(d, expiry=exp, strike=strike, right=right, limit=min(limit, 5000), offset=offset)
+
+    def get_option_contract_range(
+        self,
+        underlying: str = "NIFTY",
+        expiry: str = "",
+        strike: float = 0.0,
+        right: str = "CE",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        limit: int = 500,
+        offset: int = 0
+    ) -> List[OptionContractBar]:
+        validate_date_range(start_date, end_date)
+        reader = self.get_options_reader(underlying)
+        exp = datetime.strptime(expiry[:10], "%Y-%m-%d").date()
+        s_d = datetime.strptime(start_date[:10], "%Y-%m-%d").date() if start_date else None
+        e_d = datetime.strptime(end_date[:10], "%Y-%m-%d").date() if end_date else None
+        return reader.get_contract_bars_range(
+            expiry=exp,
+            strike=strike,
+            right=right,
+            start_date=s_d,
+            end_date=e_d,
+            limit=min(limit, 5000),
+            offset=offset
+        )
+
+    def iter_option_contract(
+        self,
+        underlying: str = "NIFTY",
+        expiry: str = "",
+        strike: float = 0.0,
+        right: str = "CE",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        batch_size: int = 5000
+    ) -> Iterator[List[OptionContractBar]]:
+        reader = self.get_options_reader(underlying)
+        exp = datetime.strptime(expiry[:10], "%Y-%m-%d").date()
+        s_d = datetime.strptime(start_date[:10], "%Y-%m-%d").date() if start_date else None
+        e_d = datetime.strptime(end_date[:10], "%Y-%m-%d").date() if end_date else None
+        return reader.iter_contract_bars(
+            expiry=exp,
+            strike=strike,
+            right=right,
+            start_date=s_d,
+            end_date=e_d,
+            batch_size=batch_size
+        )
 
     def get_option_straddle(
         self,

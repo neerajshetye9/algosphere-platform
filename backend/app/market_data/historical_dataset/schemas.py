@@ -1,6 +1,16 @@
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, Field
 
+class ChildRootSummary(BaseModel):
+    name: str
+    path: str
+    months: int
+    first_date: Optional[str] = None
+    last_date: Optional[str] = None
+    has_spot: bool = False
+    has_futures: bool = False
+    has_options: bool = False
+
 class DatasetSummary(BaseModel):
     underlying: str
     months_here: int
@@ -16,6 +26,8 @@ class DatasetSummary(BaseModel):
     has_options: bool = False
     futures_files_count: int = 0
     expiries_count: Optional[int] = None
+    discovered_roots_count: int = 1
+    child_roots: List[ChildRootSummary] = []
 
 class DatasetAvailabilityResponse(BaseModel):
     configured: bool
@@ -145,6 +157,19 @@ class ValidationSkippedCheck(BaseModel):
     name: str
     reason: str
 
+class ChildRootValidationReport(BaseModel):
+    root_name: str
+    root_path: str
+    overall_status: str
+    all_passed: bool
+    checks: List[ValidationCheckResult]
+    checks_skipped: List[ValidationSkippedCheck] = []
+    missing_files: List[str] = []
+    corrupt_files: List[str] = []
+    iv_solved_pct: Optional[float] = None
+    total_rows: Optional[int] = None
+    summary: str
+
 class DatasetValidationReport(BaseModel):
     underlying: str
     overall_status: str = "valid"  # "valid", "partial", "invalid"
@@ -156,4 +181,6 @@ class DatasetValidationReport(BaseModel):
     warnings: List[str] = []
     total_rows: Optional[int] = None
     iv_solved_pct: Optional[float] = None
+    discovered_roots_count: int = 1
+    child_reports: List[ChildRootValidationReport] = []
     summary: str
