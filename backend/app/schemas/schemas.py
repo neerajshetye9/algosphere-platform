@@ -76,6 +76,7 @@ class MarketQuote(BaseModel):
     volume: float
     timestamp: str
     is_replay: bool = False
+    session_id: Optional[str] = None
 
 
 # ----------------- Watchlist Schemas -----------------
@@ -191,6 +192,13 @@ class BacktestResultResponse(BaseModel):
 
 
 # ----------------- Paper Trading & Order Schemas -----------------
+class MarketTickIngest(BaseModel):
+    symbol: str
+    price: float
+    user_id: Optional[str] = None
+    source: str = "INTERNAL_INGESTION_WORKER"
+
+
 class OrderCreate(BaseModel):
     symbol: str
     side: str = Field(..., pattern="^(BUY|SELL)$")

@@ -64,3 +64,18 @@ def get_current_user_optional(
         return get_current_user(db, token, authorization)
     except Exception:
         return None
+
+
+def verify_internal_worker_token(
+    x_internal_token: str | None = Header(None, alias="X-Internal-Token")
+) -> bool:
+    """
+    Enforces internal service boundary for authoritative market ingestion and tick processing.
+    Ordinary frontend users cannot supply market ticks.
+    """
+    if not x_internal_token or x_internal_token != settings.INTERNAL_INGESTION_SECRET:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Authoritative market ticks can only be submitted by trusted internal ingestion workers"
+        )
+    return True

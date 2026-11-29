@@ -15,6 +15,9 @@ class Settings(BaseSettings):
     STORAGE_BACKEND: str = "local"
     S3_DATASET_PREFIX: str = "historical/1m"
 
+    # Internal Service Credentials
+    INTERNAL_INGESTION_SECRET: str = "algosphere_internal_ingestion_key_do_not_expose"
+
     # Database
     DATABASE_URL: str = "sqlite:///./algosphere.db"
 

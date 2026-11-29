@@ -324,12 +324,17 @@ class PaperTradingEngine:
     @classmethod
     def cancel_order(cls, db: Session, user_id: str, order_id: str) -> Order:
         """
-        Cancels an eligible pending simulated order.
+        Cancels an eligible pending simulated order atomically with row locking.
         """
-        order = db.query(Order).filter(
+        query = db.query(Order).filter(
             Order.id == order_id,
             Order.user_id == user_id
-        ).first()
+        )
+        try:
+            order = query.with_for_update().first()
+        except OperationalError:
+            order = query.first()
+
         if not order:
             raise EntityNotFoundException("Order", order_id)
 
@@ -339,7 +344,7 @@ class PaperTradingEngine:
         order.status = "CANCELLED"
         db.commit()
         db.refresh(order)
-        logger.info(f"[PAPER TRADING] Order {order_id} cancelled by user {user_id}")
+        logger.info(f"[PAPER TRADING] Order {order_id} atomically cancelled by user {user_id}")
         return order
 
     @classmethod
@@ -348,28 +353,47 @@ class PaperTradingEngine:
         db: Session,
         symbol: str,
         current_market_price: float,
+        user_id: Optional[str] = None,
+        source: str = "TRUSTED_MARKET_INGESTION",
         timestamp: Optional[str] = None
     ) -> List[Order]:
         """
         Event-driven pending order evaluation.
-        Processes all eligible PENDING orders for the given symbol upon new market price update.
+        Processes eligible PENDING orders upon authoritative market price update.
+        If user_id is provided, strictly restricts evaluation to orders owned by that user.
+        Uses database row-locking and atomic state checks to guarantee concurrency safety.
         """
         cost_model = CostModel(slippage_pct=0.05, brokerage_per_trade=20.0)
         sym_clean = symbol.upper()
 
-        pending_orders = db.query(Order).filter(
+        query = db.query(Order).filter(
             Order.symbol == sym_clean,
             Order.status == "PENDING"
-        ).all()
+        )
+        if user_id:
+            query = query.filter(Order.user_id == user_id)
 
+        pending_orders = query.all()
         filled_orders: List[Order] = []
 
-        for order in pending_orders:
-            # Re-fetch order status to prevent race conditions
-            if order.status != "PENDING":
+        for o_candidate in pending_orders:
+            # Atomically lock and refresh the order row to prevent concurrent double-fills
+            try:
+                order = db.query(Order).filter(
+                    Order.id == o_candidate.id,
+                    Order.status == "PENDING"
+                ).with_for_update().first()
+            except OperationalError:
+                order = db.query(Order).filter(
+                    Order.id == o_candidate.id,
+                    Order.status == "PENDING"
+                ).first()
+
+            if not order:
+                # Order was already processed, filled, or cancelled by a concurrent transaction
                 continue
 
-            user_id = order.user_id
+            order_user_id = order.user_id
             side = order.side.upper()
             order_type = order.order_type.upper()
             quantity = order.quantity
@@ -404,9 +428,9 @@ class PaperTradingEngine:
             if not should_fill:
                 continue
 
-            portfolio = cls.get_or_create_portfolio(db, user_id, lock=True)
+            portfolio = cls.get_or_create_portfolio(db, order_user_id, lock=True)
             pos_query = db.query(Position).filter(
-                Position.user_id == user_id,
+                Position.user_id == order_user_id,
                 Position.symbol == sym_clean
             )
             try:
@@ -438,7 +462,7 @@ class PaperTradingEngine:
 
                 if not pos:
                     pos = Position(
-                        user_id=user_id,
+                        user_id=order_user_id,
                         symbol=sym_clean,
                         quantity=quantity,
                         average_buy_price=round_cur(acquisition_cost / d_qty),
@@ -489,7 +513,7 @@ class PaperTradingEngine:
             order.charges = charges
 
             trade = Trade(
-                user_id=user_id,
+                user_id=order_user_id,
                 order_id=order.id,
                 symbol=sym_clean,
                 side=side,
@@ -501,7 +525,7 @@ class PaperTradingEngine:
             db.add(trade)
 
             audit = AuditLog(
-                user_id=user_id,
+                user_id=order_user_id,
                 action=f"SIMULATED_PENDING_FILLED_{side}_{order_type}",
                 details={
                     "order_id": order.id,
@@ -509,14 +533,16 @@ class PaperTradingEngine:
                     "quantity": quantity,
                     "fill_price": fill_price,
                     "charges": charges,
-                    "realized_pnl": realized_pnl
+                    "realized_pnl": realized_pnl,
+                    "tick_source": source,
+                    "tick_timestamp": timestamp or datetime.now(timezone.utc).isoformat()
                 }
             )
             db.add(audit)
             db.commit()
             db.refresh(order)
             filled_orders.append(order)
-            logger.info(f"[PAPER TRADING] Pending order {order.id} triggered and FILLED @ ₹{fill_price:.2f}")
+            logger.info(f"[PAPER TRADING] Pending order {order.id} triggered via {source} and FILLED @ ₹{fill_price:.2f}")
 
         return filled_orders
 
