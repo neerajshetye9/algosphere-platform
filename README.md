@@ -51,7 +51,15 @@
 8. **Market Replay Engine:**
    - Chronological tick-by-tick and candle-by-candle replay at configurable speeds (1x to 50x) broadcasting over WebSockets (`/ws/market`).
 
-9. **AWS Cloud-Native Foundation:**
+9. **Historical Multi-Asset & Options Dataset Integration (NIFTY 2026):**
+   - High-performance Polars lazy reader utilizing Hive directory partitioning (`underlying=*/year=*/month=*`).
+   - Contract-aware 1-minute historical options data preserving full contract identity (`underlying`, `expiry`, `strike`, `right`, `ts`).
+   - Pre-computed Black-Scholes Greeks ($\Delta, \nu, \Theta, \Gamma$) and decimal Implied Volatility ($\sigma$), with SQL NULL semantics for unsolved Greeks.
+   - Parity-forward ATM strike selection and timestamp-aligned synthetic CE/PE straddles.
+   - Dual-mode spot representation: authentic index point series (`GET /spot/points`) vs derived session-resampled OHLC (`GET /spot`, `is_derived=True`).
+   - Integrated provenance and validation CLI with SHA256 checksum and financial sanity verification (`scripts/validate_historical_dataset.py`).
+
+10. **AWS Cloud-Native Foundation:**
    - Integration-ready for Amazon Aurora MySQL, DynamoDB portfolio state, S3 Parquet datasets, SQS ingestion queues, and Cognito identity tokens with automated local resilience.
 
 ---
@@ -189,6 +197,12 @@ source .venv/bin/activate
 
 # Install dependencies
 pip install -r backend/requirements.txt
+
+# (Optional) Point to Historical Market Dataset (e.g. NIFTY 2026)
+export HISTORICAL_DATA_ROOT="/path/to/NIFTY_2026_DATA"
+
+# Run dataset validation & provenance checks
+python scripts/validate_historical_dataset.py
 
 # Start backend server
 uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload

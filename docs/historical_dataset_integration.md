@@ -67,7 +67,25 @@ The adapter adheres to strict mathematical conventions:
 
 ---
 
-## 4. Environment Configuration & Setup
+## 4. Spot Data Representation (Case B vs Genuine OHLC)
+
+In quantitative datasets, spot index feeds fail into two distinct categories:
+- **Case A (Genuine OHLC):** Exchange provides separate trade-level Open, High, Low, and Close prints for each bar.
+- **Case B (Index Level Observations):** The underlying feed provides a point series of the computed cash index level at 1-minute intervals (`ts`, `spot`).
+
+The NIFTY 2026 historical spot feed is **Case B**. AlgoSphere models this transparently:
+
+1. **Authentic Point Series Endpoint:**
+   `GET /api/v1/market-data/spot/points`  
+   Exposes the pure index observation series (`timestamp`, `spot`, `is_point=True`) without artificial OHLC inflation.
+
+2. **Derived Candle Series Endpoint:**
+   `GET /api/v1/market-data/spot`  
+   Provides synthetic flat OHLC (`open=high=low=close=spot`) for 1-minute intervals and window-resampled bars for higher timeframes (`open=first`, `high=max`, `low=min`, `close=last`). Every candle is explicitly marked with `is_derived=True` to inform consumers and charting widgets that the bar is synthesized from index points rather than exchange trade ticks.
+
+---
+
+## 5. Environment Configuration & Setup
 
 ### Environment Variable
 
@@ -85,10 +103,18 @@ HISTORICAL_DATA_ROOT=/home/neerajshetye/TY/AWS/Dataset/nifty-1min-2026
 
 ---
 
-## 5. Verification & Provenance Script
+## 6. Verification & Provenance
 
-AlgoSphere includes an automated validation CLI script:
+### A. Original Dataset Verifier
+The upstream dataset ships with its native verifier script. From within the extracted dataset directory:
+```bash
+# In <HISTORICAL_DATA_ROOT>:
+python verify.py --quick    # Quick data sanity checks
+python verify.py            # Complete file-by-file SHA256 checksum validation
+```
 
+### B. AlgoSphere Integrated Validation CLI
+AlgoSphere provides an integrated CLI tool implementing full parity with the upstream verification rules:
 ```bash
 # Quick validation on local dataset:
 .venv/bin/python scripts/validate_historical_dataset.py --root /path/to/NIFTY_2026_DATA
@@ -97,83 +123,64 @@ AlgoSphere includes an automated validation CLI script:
 .venv/bin/python scripts/validate_historical_dataset.py --root /path/to/NIFTY_2026_DATA --checksums
 ```
 
-### Verification Checks:
-1. **Partition Discovery:** Validates present monthly partitions against manifest catalog. Partial downloads (e.g. 10 months of 2026 out of 84 in full history) are recognized as valid slices.
-2. **ATM Delta Sanity:** Verifies $|\Delta_{\text{ATM}}| \approx 0.50$ (validating Greeks were derived from forward).
-3. **Futures Basis Sanity:** Verifies $\text{fut\_basis} \approx 0$ on matching expiries.
-4. **NaN Elimination:** Confirms zero `NaN` occurrences across all numeric columns.
-5. **Checksums (Optional):** Validates byte size and SHA-256 digests against `_manifest.json`.
+### Validation Rules & Thresholds:
+- **Manifest Integrity:** Verifies `_manifest.json` structural validity.
+- **File Integrity:** Verifies file size and SHA-256 hashes against manifest metadata.
+- **Partial vs Corrupt Detection:** Slices missing partitions from the full catalog are classified as `overall_status: partial` (valid slice), never falsely flagged as corrupt. Corrupt files are explicitly flagged with size or hash discrepancies.
+- **ATM Delta Sanity:** Verifies $|\Delta_{\text{ATM}}| \in [0.42, 0.58]$ on options with moneyness $0.99 \le K/F \le 1.01$ and $\text{DTE} > 5$.
+- **IV Solver Coverage:** Validates that solved IV coverage exceeds the documented $\ge 85.0\%$ threshold.
+- **Futures Basis:** Checks $|\text{fut\_basis median}| \le 25.0$ pts only where matching futures data is available. If unavailable, reported as `checks_skipped: not_applicable`.
+- **NaN Elimination:** Asserts zero NaNs across all Greek columns (`iv`, `delta`, `gamma`, `vega`, `theta`).
 
 ---
 
-## 6. Authenticated REST API Reference
+## 7. Authenticated REST API Reference
 
 All endpoints are mounted under `/api/v1/market-data` and require a valid Bearer token (`Authorization: Bearer <TOKEN>`).
 
-### A. Availability & Summaries
+### Query Constraints & Bounded Execution:
+- **Maximum Limit:** `limit` is bounded between 1 and 5000 records (`le=5000`).
+- **Pagination Support:** Endpoints accept `offset: int = 0` for deterministic, gap-free pagination.
+- **Date Window Bounding:** Range queries (`start_date` to `end_date`) cannot exceed **180 days** for minute-level queries, preventing runaway memory allocations. Exceeding windows return HTTP `400 Bad Request`.
+- **Partition Pushdown:** Single-date queries directly target the specific monthly partition file (`year=YYYY/month=MM/part.parquet`), bypassing unrelated years/months completely.
+
+### Endpoint Catalog:
 - `GET /api/v1/market-data/availability`  
   Returns configuration status, discovered underlyings, date spans, and dataset flags.
 - `GET /api/v1/market-data/datasets`  
   Returns array of `DatasetSummary` objects for all discovered underlyings.
 - `GET /api/v1/market-data/validate?underlying=NIFTY`  
   Executes automated validation suite and returns `DatasetValidationReport`.
-
-### B. Spot Market Data
-- `GET /api/v1/market-data/spot?underlying=NIFTY&timeframe=5m&start_date=2026-01-01&end_date=2026-01-31&limit=500`  
-  Retrieves chronological OHLCV candles with session-anchored resampling (09:15:00 IST open). Returns standard `Candle` schema.
-
-### C. Futures Market Data
-- `GET /api/v1/market-data/futures?underlying=NIFTY&expiry=2026-01-29&limit=500`  
+- `GET /api/v1/market-data/spot/points?underlying=NIFTY&limit=500&offset=0`  
+  Retrieves authentic index point observations (`is_point=True`).
+- `GET /api/v1/market-data/spot?underlying=NIFTY&timeframe=5m&limit=500&offset=0`  
+  Retrieves chronological OHLCV candles (`is_derived=True`) with session-anchored resampling (09:15:00 IST open).
+- `GET /api/v1/market-data/futures?underlying=NIFTY&expiry=2026-01-29&limit=500&offset=0`  
   Retrieves 1-minute futures bars with open interest (`oi`), volume, and contract symbol.
-
-### D. Options Market Data
 - `GET /api/v1/market-data/options/expiries?underlying=NIFTY&monthly_only=false`  
   Returns list of ISO expiry dates listed in the dataset.
 - `GET /api/v1/market-data/options/strikes?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29`  
   Returns available strike prices quoted on that trading day.
 - `GET /api/v1/market-data/options/chain?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&at_time=15:10`  
   Returns full option chain at that minute, including parity forward, ATM strike, Greeks, and contract prices.
-- `GET /api/v1/market-data/options/contract?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&strike=24000&right=CE`  
+- `GET /api/v1/market-data/options/contract?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&strike=24000&right=CE&limit=500&offset=0`  
   Returns 1-minute historical bars for a single contract with Greeks (`iv`, `delta`, `gamma`, `vega`, `theta`).
-- `GET /api/v1/market-data/options/straddle?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&strike=24000`  
+- `GET /api/v1/market-data/options/straddle?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&strike=24000&limit=500&offset=0`  
   Returns timestamp-joined synthetic straddle prices, net delta, average IV, and net theta burn.
 - `GET /api/v1/market-data/options/expiry-depth?underlying=NIFTY&date=2026-01-15`  
   Analyzes market depth (strikes, rows, traded bars, median forward) across all expiries on that trading day.
 
 ---
 
-## 7. Replay & Backtesting Integration
+## 8. Architectural Boundaries
 
-- **Replay Adapter:** `ReplaySession` automatically resolves `NIFTY` spot candles from the historical dataset when `symbol="NIFTY"` is loaded. Replay sessions maintain strict user ownership, WebSocket quote isolation, and speed control.
-- **Backtesting Integration:** Single-instrument strategies can target `NIFTY` spot data via `ParquetDataReader.load_candles("NIFTY", timeframe="1m")`.
-- **Options Backtesting Boundary:** Multi-leg options execution remains separated for a future options backtesting milestone. Contract-level historical data and Greeks are fully exposed for quantitative research.
-
----
-
-## 8. Implementation Status & Limitations
-
-### Fully Implemented and Tested:
-- [x] Manifest parsing, partial download recognition, and missing partition detection.
-- [x] Contract-aware multi-contract row preservation on identical timestamps.
-- [x] Parity-forward ATM strike selection.
-- [x] Timestamp-aligned CE/PE straddles with net Greeks.
-- [x] Unsolved Greeks NULL semantics (no NaNs).
-- [x] Spot reader with NSE session-anchored resampling (09:15 IST).
-- [x] Multi-expiry futures reader.
-- [x] Authenticated `/api/v1/market-data/*` API endpoints.
-- [x] Fallback integration into `ParquetDataReader` and `ReplaySession`.
-- [x] Automated CLI validator (`scripts/validate_historical_dataset.py`).
-- [x] 11 dedicated automated test suites (`backend/tests/test_historical_dataset.py`).
-
-### Validated on Real Dataset:
-- Validated against `/home/neerajshetye/TY/AWS/Dataset/nifty-1min-2026`:
-  - 10 months (2026-01-01 to 2026-10-23).
-  - 65,173,890 options rows across 49 expiries.
-  - ATM $|\Delta| = 0.4961$ (OK), $\text{fut\_basis}$ median $= +4.35$ pts (OK), zero NaNs (OK).
-
-### Future Work:
-- Multi-leg options execution simulation engine (slippage, margin, assignment).
-- Multi-asset expansion when BANKNIFTY or SENSEX archives are provided.
+- **Historical Data vs. Replay vs. Live:**
+  - Historical data endpoints provide analytical REST queries into stored Parquet archives.
+  - The Market Replay engine streams historical spot candles chronologically over WebSockets (`/ws/market`) into user-owned sessions with pause/speed controls.
+  - Neither feature connects to live broker trade execution APIs.
+- **Options Backtesting Boundary:**
+  - Single-instrument spot strategies can target historical `NIFTY` spot candles via `ParquetDataReader.load_candles("NIFTY")`.
+  - Multi-leg options execution simulation (delta hedging, auto-assignment, margin, complex spreads) is partitioned for a dedicated future options-engine milestone. Contract-level historical data and Greeks are fully exposed for quantitative research.
 
 ---
 
