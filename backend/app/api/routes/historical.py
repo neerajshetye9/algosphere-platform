@@ -1,0 +1,242 @@
+from typing import List, Optional
+from fastapi import APIRouter, Depends, Query, HTTPException, status
+from backend.app.models.entities import User
+from backend.app.dependencies import get_current_user
+from backend.app.schemas.schemas import Candle
+from backend.app.market_data.historical_dataset.service import historical_dataset_service
+from backend.app.market_data.historical_dataset.schemas import (
+    DatasetAvailabilityResponse,
+    DatasetSummary,
+    DatasetValidationReport,
+    FuturesBarItem,
+    OptionContractBar,
+    OptionChainResponse,
+    StraddleBar,
+    ExpiryDepthItem
+)
+
+router = APIRouter(prefix="/market-data", tags=["Historical Market Data"])
+
+def _ensure_dataset_configured():
+    if not historical_dataset_service.is_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Historical market dataset is not configured on this server. Set HISTORICAL_DATA_ROOT."
+        )
+
+@router.get("/availability", response_model=DatasetAvailabilityResponse)
+def get_dataset_availability(current_user: User = Depends(get_current_user)):
+    """Returns the configuration status and discovered dataset summaries."""
+    return historical_dataset_service.get_availability()
+
+@router.get("/datasets", response_model=List[DatasetSummary])
+def get_datasets(current_user: User = Depends(get_current_user)):
+    """Lists summary of available underlyings and partition coverage."""
+    _ensure_dataset_configured()
+    avail = historical_dataset_service.get_availability()
+    return avail.underlyings
+
+@router.get("/validate", response_model=DatasetValidationReport)
+def validate_dataset(
+    underlying: str = Query("NIFTY", description="Underlying name, e.g. NIFTY"),
+    check_checksums: bool = Query(False, description="Run SHA256 verification against manifest"),
+    current_user: User = Depends(get_current_user)
+):
+    """Executes data sanity and provenance validation on the specified underlying."""
+    _ensure_dataset_configured()
+    try:
+        return historical_dataset_service.validate_dataset(underlying=underlying, check_checksums=check_checksums)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Validation failed: {str(e)}")
+
+@router.get("/spot", response_model=List[Candle])
+def get_spot_candles(
+    underlying: str = Query("NIFTY", description="Underlying name (e.g. NIFTY)"),
+    timeframe: str = Query("1m", description="Candle timeframe: 1m, 5m, 15m, 30m, 1h, 1d"),
+    start_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
+    limit: int = Query(500, ge=1, le=5000, description="Max candles to return"),
+    current_user: User = Depends(get_current_user)
+):
+    """Retrieves chronological spot candles with session-anchored resampling."""
+    _ensure_dataset_configured()
+    try:
+        candles = historical_dataset_service.get_spot_candles(
+            underlying=underlying,
+            start_date=start_date,
+            end_date=end_date,
+            timeframe=timeframe,
+            limit=limit
+        )
+        if not candles:
+            raise HTTPException(status_code=404, detail=f"No spot data found for {underlying} in the specified date range.")
+        return candles
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/futures", response_model=List[FuturesBarItem])
+def get_futures(
+    underlying: str = Query("NIFTY", description="Underlying symbol"),
+    expiry: Optional[str] = Query(None, description="Futures expiry date (YYYY-MM-DD)"),
+    start_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
+    limit: int = Query(500, ge=1, le=5000, description="Max bars to return"),
+    current_user: User = Depends(get_current_user)
+):
+    """Retrieves futures contract minute bars with open interest and expiry metadata."""
+    _ensure_dataset_configured()
+    try:
+        bars = historical_dataset_service.get_futures_bars(
+            underlying=underlying,
+            expiry=expiry,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit
+        )
+        if not bars:
+            raise HTTPException(status_code=404, detail=f"No futures bars found for {underlying}.")
+        return bars
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/options/expiries", response_model=List[str])
+def get_option_expiries(
+    underlying: str = Query("NIFTY", description="Underlying symbol"),
+    monthly_only: bool = Query(False, description="Filter for monthly expiries only"),
+    current_user: User = Depends(get_current_user)
+):
+    """Lists available options expiries for the underlying."""
+    _ensure_dataset_configured()
+    try:
+        expiries = historical_dataset_service.get_option_expiries(underlying=underlying, monthly_only=monthly_only)
+        if not expiries:
+            raise HTTPException(status_code=404, detail=f"No option expiries found for {underlying}.")
+        return expiries
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/options/strikes", response_model=List[float])
+def get_option_strikes(
+    underlying: str = Query("NIFTY", description="Underlying symbol"),
+    date: str = Query(..., description="Trading date (YYYY-MM-DD)"),
+    expiry: Optional[str] = Query(None, description="Expiry date (YYYY-MM-DD)"),
+    current_user: User = Depends(get_current_user)
+):
+    """Lists available option strikes for a given trading date and optional expiry."""
+    _ensure_dataset_configured()
+    try:
+        strikes = historical_dataset_service.get_option_strikes(underlying=underlying, query_date=date, expiry=expiry)
+        if not strikes:
+            raise HTTPException(status_code=404, detail=f"No strikes found for {underlying} on {date}.")
+        return strikes
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/options/chain", response_model=OptionChainResponse)
+def get_option_chain(
+    underlying: str = Query("NIFTY", description="Underlying symbol"),
+    date: str = Query(..., description="Trading date (YYYY-MM-DD)"),
+    expiry: str = Query(..., description="Contract expiry (YYYY-MM-DD)"),
+    at_time: str = Query("15:10", description="Time of day (HH:MM)"),
+    current_user: User = Depends(get_current_user)
+):
+    """Retrieves the full option chain at a specific minute with ATM selection based on parity forward."""
+    _ensure_dataset_configured()
+    try:
+        chain_res = historical_dataset_service.get_option_chain(
+            underlying=underlying,
+            query_date=date,
+            expiry=expiry,
+            at_time=at_time
+        )
+        if not chain_res.chain:
+            raise HTTPException(status_code=404, detail=f"No option chain data found for {underlying} on {date} at {at_time}.")
+        return chain_res
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/options/contract", response_model=List[OptionContractBar])
+def get_option_contract(
+    underlying: str = Query("NIFTY", description="Underlying symbol"),
+    date: str = Query(..., description="Trading date (YYYY-MM-DD)"),
+    expiry: str = Query(..., description="Contract expiry (YYYY-MM-DD)"),
+    strike: float = Query(..., description="Strike price"),
+    right: str = Query("CE", description="Right: CE or PE"),
+    limit: int = Query(500, ge=1, le=5000, description="Max bars to return"),
+    current_user: User = Depends(get_current_user)
+):
+    """Retrieves 1-minute historical bars for a specific contract with IV and Greeks."""
+    _ensure_dataset_configured()
+    try:
+        bars = historical_dataset_service.get_option_contract(
+            underlying=underlying,
+            query_date=date,
+            expiry=expiry,
+            strike=strike,
+            right=right,
+            limit=limit
+        )
+        if not bars:
+            raise HTTPException(status_code=404, detail=f"No contract bars found for {underlying} {strike} {right} on {date}.")
+        return bars
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/options/straddle", response_model=List[StraddleBar])
+def get_option_straddle(
+    underlying: str = Query("NIFTY", description="Underlying symbol"),
+    date: str = Query(..., description="Trading date (YYYY-MM-DD)"),
+    expiry: str = Query(..., description="Contract expiry (YYYY-MM-DD)"),
+    strike: Optional[float] = Query(None, description="Strike price (defaults to ATM if omitted)"),
+    limit: int = Query(500, ge=1, le=5000, description="Max bars to return"),
+    current_user: User = Depends(get_current_user)
+):
+    """Retrieves synthetic straddle (CE + PE joined strictly on timestamp) with net Greeks."""
+    _ensure_dataset_configured()
+    try:
+        straddle = historical_dataset_service.get_option_straddle(
+            underlying=underlying,
+            query_date=date,
+            expiry=expiry,
+            strike=strike,
+            limit=limit
+        )
+        if not straddle:
+            raise HTTPException(status_code=404, detail=f"No straddle could be formed for {underlying} on {date}.")
+        return straddle
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/options/expiry-depth", response_model=List[ExpiryDepthItem])
+def get_expiry_depth(
+    underlying: str = Query("NIFTY", description="Underlying symbol"),
+    date: str = Query(..., description="Trading date (YYYY-MM-DD)"),
+    current_user: User = Depends(get_current_user)
+):
+    """Analyzes market depth across all listed expiries for a trading date."""
+    _ensure_dataset_configured()
+    try:
+        depth = historical_dataset_service.get_expiry_depth(underlying=underlying, query_date=date)
+        if not depth:
+            raise HTTPException(status_code=404, detail=f"No depth data found for {underlying} on {date}.")
+        return depth
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))

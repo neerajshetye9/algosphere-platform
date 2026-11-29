@@ -20,6 +20,7 @@ from backend.app.api.routes.backtests import router as backtests_router
 from backend.app.api.routes.orders import router as orders_router
 from backend.app.api.routes.portfolio import router as portfolio_router
 from backend.app.api.routes.analytics import router as analytics_router
+from backend.app.api.routes.historical import router as historical_router
 
 
 @asynccontextmanager
@@ -71,6 +72,7 @@ app.include_router(backtests_router, prefix="/api/v1")
 app.include_router(orders_router, prefix="/api/v1")
 app.include_router(portfolio_router, prefix="/api/v1")
 app.include_router(analytics_router, prefix="/api/v1")
+app.include_router(historical_router, prefix="/api/v1")
 
 
 @app.get("/health")

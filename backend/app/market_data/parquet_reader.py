@@ -75,6 +75,22 @@ class LocalStorageProvider(MarketDataStorageProvider):
         local_file = os.path.join(settings.LOCAL_PARQUET_DIR, f"{symbol}_1m.parquet")
         if os.path.exists(local_file):
             return local_file
+        local_exact = os.path.join(settings.LOCAL_PARQUET_DIR, f"{symbol}.parquet")
+        if os.path.exists(local_exact):
+            return local_exact
+
+        from backend.app.market_data.historical_dataset.service import historical_dataset_service
+        if historical_dataset_service.is_configured():
+            target_und = "NIFTY" if symbol.upper() in ("NIFTY", "NIFTY50") else symbol.upper()
+            try:
+                reader = historical_dataset_service.get_spot_reader(target_und)
+                if reader.is_available:
+                    raise FileNotFoundError(f"Delegating {symbol} to historical spot reader")
+            except FileNotFoundError:
+                raise
+            except Exception:
+                pass
+
         if os.path.exists(settings.LOCAL_PARQUET_DIR):
             for f in os.listdir(settings.LOCAL_PARQUET_DIR):
                 if f.startswith(symbol) and f.endswith(".parquet"):
@@ -253,6 +269,28 @@ class ParquetDataReader:
         """
         provider = storage_provider or get_storage_provider()
         columns = ["datetime", "open", "high", "low", "close", "volume", "open_interest"]
+
+        # If single-file dataset is not found, check if historical dataset service provides spot data
+        try:
+            if hasattr(provider, "get_parquet_file"):
+                provider.get_parquet_file(symbol.upper())
+        except FileNotFoundError:
+            from backend.app.market_data.historical_dataset.service import historical_dataset_service
+            if historical_dataset_service.is_configured():
+                target_und = "NIFTY" if symbol.upper() in ("NIFTY", "NIFTY50") else symbol.upper()
+                try:
+                    reader = historical_dataset_service.get_spot_reader(target_und)
+                    if reader.is_available:
+                        return historical_dataset_service.get_spot_candles(
+                            underlying=target_und,
+                            start_date=start_date,
+                            end_date=end_date,
+                            timeframe=timeframe,
+                            limit=limit or 5000
+                        )
+                except Exception:
+                    pass
+            raise
 
         # Date filtering pushdown bounds
         start_bound = f"{start_date} 00:00:00" if start_date else None
