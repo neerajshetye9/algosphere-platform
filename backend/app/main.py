@@ -40,7 +40,7 @@ async def lifespan(app: FastAPI):
     logger.info("AlgoSphere backend service started successfully.")
     yield
     # Shutdown
-    await replay_manager.stop()
+    await replay_manager.stop_all()
     logger.info("AlgoSphere backend service stopped.")
 
 

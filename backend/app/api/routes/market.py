@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from backend.app.database import get_db
 from backend.app.models.entities import Instrument, User
 from backend.app.schemas.schemas import InstrumentSchema, Candle, MarketQuote, ReplayControlRequest
-from backend.app.dependencies import get_current_user_optional
+from backend.app.dependencies import get_current_user
 from backend.app.market_data.parquet_reader import ParquetDataReader
 from backend.app.market_data.replay import replay_manager
 from backend.app.indicators.engine import IndicatorEngine
@@ -94,28 +94,55 @@ def get_candles(
 @router.post("/replay/control")
 async def control_replay(
     req: ReplayControlRequest,
-    current_user: Optional[User] = Depends(get_current_user_optional)
+    current_user: User = Depends(get_current_user)
 ):
-    session_id = req.session_id or (f"user_{current_user.id}" if current_user else "default")
+    session_id = req.session_id or f"user_{current_user.id}"
     act = req.action.lower()
-    if act == "start":
-        sym = req.symbol or "NIFTY50"
-        spd = req.speed or 2.0
-        tf = req.timeframe or "1m"
-        await replay_manager.start(sym, req.start_date, spd, tf, session_id=session_id)
-        return {"status": "started", "session_id": session_id, "symbol": sym, "speed": spd, "timeframe": tf}
-    elif act == "pause":
-        await replay_manager.pause(session_id=session_id)
-        return {"status": "paused", "session_id": session_id}
-    elif act == "resume":
-        await replay_manager.resume(session_id=session_id)
-        return {"status": "resumed", "session_id": session_id}
-    elif act == "stop":
-        await replay_manager.stop(session_id=session_id)
-        return {"status": "stopped", "session_id": session_id}
-    elif act == "set_speed":
-        spd = req.speed or 1.0
-        replay_manager.set_speed(spd, session_id=session_id)
-        return {"status": "speed_updated", "session_id": session_id, "speed": spd}
-    else:
-        raise HTTPException(status_code=400, detail="Invalid replay action")
+    try:
+        if act == "start":
+            sym = req.symbol or "NIFTY50"
+            spd = req.speed or 2.0
+            tf = req.timeframe or "1m"
+            await replay_manager.start(sym, req.start_date, spd, tf, session_id=session_id, owner_id=current_user.id)
+            return {"status": "started", "session_id": session_id, "symbol": sym, "speed": spd, "timeframe": tf}
+        elif act == "pause":
+            await replay_manager.pause(session_id=session_id, owner_id=current_user.id)
+            return {"status": "paused", "session_id": session_id}
+        elif act == "resume":
+            await replay_manager.resume(session_id=session_id, owner_id=current_user.id)
+            return {"status": "resumed", "session_id": session_id}
+        elif act == "stop":
+            await replay_manager.stop(session_id=session_id, owner_id=current_user.id)
+            return {"status": "stopped", "session_id": session_id}
+        elif act == "set_speed":
+            spd = req.speed or 1.0
+            replay_manager.set_speed(spd, session_id=session_id, owner_id=current_user.id)
+            return {"status": "speed_updated", "session_id": session_id, "speed": spd}
+        elif act == "status":
+            return replay_manager.get_status(session_id=session_id, owner_id=current_user.id)
+        else:
+            raise HTTPException(status_code=400, detail="Invalid replay action")
+    except PermissionError:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Forbidden: You do not own or have permission to access replay session '{session_id}'"
+        )
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.get("/replay/status")
+async def get_replay_status(
+    session_id: Optional[str] = Query(None),
+    current_user: User = Depends(get_current_user)
+):
+    target_session = session_id or f"user_{current_user.id}"
+    try:
+        return replay_manager.get_status(session_id=target_session, owner_id=current_user.id)
+    except PermissionError:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Forbidden: You do not own or have permission to access replay session '{target_session}'"
+        )
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))

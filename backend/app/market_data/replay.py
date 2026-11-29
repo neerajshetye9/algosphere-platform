@@ -12,10 +12,18 @@ from backend.app.schemas.schemas import Candle, MarketQuote
 from backend.app.market_data.parquet_reader import ParquetDataReader
 from backend.app.core.logging import logger
 
+import asyncio
+from typing import Dict, List, Optional, Callable, Any
+from datetime import datetime
+from backend.app.schemas.schemas import Candle, MarketQuote
+from backend.app.market_data.parquet_reader import ParquetDataReader
+from backend.app.core.logging import logger
+
 class ReplaySession:
-    def __init__(self, session_id: str, user_id: Optional[str] = None):
+    def __init__(self, session_id: str, owner_id: Optional[str] = None, user_id: Optional[str] = None):
         self.session_id: str = session_id
-        self.user_id: Optional[str] = user_id
+        self.owner_id: str = owner_id or user_id or "system"
+        self.user_id: str = self.owner_id  # alias
         self.is_running: bool = False
         self.is_paused: bool = False
         self.current_symbol: str = "NIFTY50"
@@ -25,6 +33,9 @@ class ReplaySession:
         self.current_index: int = 0
         self.subscribers: List[Callable[[MarketQuote], Any]] = []
         self._task: Optional[asyncio.Task] = None
+
+    def verify_ownership(self, user_id: str) -> bool:
+        return self.owner_id == user_id
 
     def load_dataset(self, symbol: str, start_date: Optional[str] = None, timeframe: str = "1m"):
         self.current_symbol = symbol
@@ -44,15 +55,15 @@ class ReplaySession:
         self.is_running = True
         self.is_paused = False
         self._task = asyncio.create_task(self._replay_loop())
-        logger.info(f"Replay started for {symbol} in session {self.session_id} at {self.speed}x speed")
+        logger.info(f"Replay started for {symbol} in session {self.session_id} (owner: {self.owner_id}) at {self.speed}x speed")
 
     async def pause(self):
         self.is_paused = True
-        logger.info(f"Replay paused in session {self.session_id}")
+        logger.info(f"Replay paused in session {self.session_id} (owner: {self.owner_id})")
 
     async def resume(self):
         self.is_paused = False
-        logger.info(f"Replay resumed in session {self.session_id}")
+        logger.info(f"Replay resumed in session {self.session_id} (owner: {self.owner_id})")
 
     async def stop(self):
         self.is_running = False
@@ -64,11 +75,25 @@ class ReplaySession:
             except asyncio.CancelledError:
                 pass
         self._task = None
-        logger.info(f"Replay stopped in session {self.session_id}")
+        logger.info(f"Replay stopped in session {self.session_id} (owner: {self.owner_id})")
 
     def set_speed(self, speed: float):
         self.speed = max(0.1, min(speed, 50.0))
-        logger.info(f"Replay speed set to {self.speed}x in session {self.session_id}")
+        logger.info(f"Replay speed set to {self.speed}x in session {self.session_id} (owner: {self.owner_id})")
+
+    def get_status(self) -> Dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "owner_id": self.owner_id,
+            "symbol": self.current_symbol,
+            "timeframe": self.timeframe,
+            "speed": self.speed,
+            "is_running": self.is_running,
+            "is_paused": self.is_paused,
+            "current_index": self.current_index,
+            "total_candles": len(self.candles),
+            "progress_pct": round((self.current_index / len(self.candles)) * 100.0, 2) if self.candles else 0.0
+        }
 
     def subscribe(self, callback: Callable[[MarketQuote], Any]):
         if callback not in self.subscribers:
@@ -125,42 +150,56 @@ class MarketReplayManager:
     def __init__(self):
         self.sessions: Dict[str, ReplaySession] = {}
         self.global_subscribers: List[Callable[[MarketQuote], Any]] = []
-        # Create default session for backward compatibility
-        self.get_or_create_session("default")
+        # Create system default session for backward compatibility
+        self.get_or_create_session("default", owner_id="system")
 
-    def get_or_create_session(self, session_id: str, user_id: Optional[str] = None) -> ReplaySession:
+    def get_or_create_session(self, session_id: str, owner_id: Optional[str] = None, user_id: Optional[str] = None) -> ReplaySession:
+        owner = owner_id or user_id or "system"
+        if session_id in self.sessions:
+            sess = self.sessions[session_id]
+            if sess.owner_id != owner and owner != "system" and sess.owner_id != "system":
+                raise PermissionError(f"User '{owner}' is not authorized to access session '{session_id}'")
+            return sess
+
+        sess = ReplaySession(session_id=session_id, owner_id=owner)
+        # Forward session events to global subscribers
+        async def forward_quote(quote: MarketQuote):
+            for g_sub in list(self.global_subscribers):
+                try:
+                    if asyncio.iscoroutinefunction(g_sub):
+                        await g_sub(quote)
+                    else:
+                        g_sub(quote)
+                except Exception as e:
+                    logger.error(f"Error in global replay subscriber callback: {e}")
+        sess.subscribe(forward_quote)
+        self.sessions[session_id] = sess
+        return sess
+
+    def get_session(self, session_id: str, owner_id: str) -> ReplaySession:
         if session_id not in self.sessions:
-            sess = ReplaySession(session_id=session_id, user_id=user_id)
-            # Forward session events to global subscribers
-            async def forward_quote(quote: MarketQuote):
-                for g_sub in list(self.global_subscribers):
-                    try:
-                        if asyncio.iscoroutinefunction(g_sub):
-                            await g_sub(quote)
-                        else:
-                            g_sub(quote)
-                    except Exception as e:
-                        logger.error(f"Error in global replay subscriber callback: {e}")
-            sess.subscribe(forward_quote)
-            self.sessions[session_id] = sess
-        return self.sessions[session_id]
+            raise KeyError(f"Replay session '{session_id}' not found")
+        sess = self.sessions[session_id]
+        if sess.owner_id != owner_id and owner_id != "system" and sess.owner_id != "system":
+            raise PermissionError(f"User '{owner_id}' is not authorized to access session '{session_id}'")
+        return sess
 
     # Properties delegating to default session for backward compatibility
     @property
     def is_running(self) -> bool:
-        return self.get_or_create_session("default").is_running
+        return self.get_or_create_session("default", owner_id="system").is_running
 
     @property
     def is_paused(self) -> bool:
-        return self.get_or_create_session("default").is_paused
+        return self.get_or_create_session("default", owner_id="system").is_paused
 
     @property
     def current_symbol(self) -> str:
-        return self.get_or_create_session("default").current_symbol
+        return self.get_or_create_session("default", owner_id="system").current_symbol
 
     @property
     def speed(self) -> float:
-        return self.get_or_create_session("default").speed
+        return self.get_or_create_session("default", owner_id="system").speed
 
     def subscribe(self, callback: Callable[[MarketQuote], Any]):
         if callback not in self.global_subscribers:
@@ -170,28 +209,40 @@ class MarketReplayManager:
         if callback in self.global_subscribers:
             self.global_subscribers.remove(callback)
 
-    async def start(self, symbol: str, start_date: Optional[str] = None, speed: float = 2.0, timeframe: str = "1m", session_id: str = "default"):
-        sess = self.get_or_create_session(session_id)
+    async def start(
+        self,
+        symbol: str,
+        start_date: Optional[str] = None,
+        speed: float = 2.0,
+        timeframe: str = "1m",
+        session_id: str = "default",
+        owner_id: str = "system"
+    ):
+        sess = self.get_or_create_session(session_id, owner_id=owner_id)
         await sess.start(symbol, start_date, speed, timeframe)
 
-    async def pause(self, session_id: str = "default"):
-        sess = self.get_or_create_session(session_id)
+    async def pause(self, session_id: str = "default", owner_id: str = "system"):
+        sess = self.get_session(session_id, owner_id=owner_id)
         await sess.pause()
 
-    async def resume(self, session_id: str = "default"):
-        sess = self.get_or_create_session(session_id)
+    async def resume(self, session_id: str = "default", owner_id: str = "system"):
+        sess = self.get_session(session_id, owner_id=owner_id)
         await sess.resume()
 
-    async def stop(self, session_id: str = "default"):
-        sess = self.get_or_create_session(session_id)
+    async def stop(self, session_id: str = "default", owner_id: str = "system"):
+        sess = self.get_session(session_id, owner_id=owner_id)
         await sess.stop()
 
-    def set_speed(self, speed: float, session_id: str = "default"):
-        sess = self.get_or_create_session(session_id)
+    def set_speed(self, speed: float, session_id: str = "default", owner_id: str = "system"):
+        sess = self.get_session(session_id, owner_id=owner_id)
         sess.set_speed(speed)
 
+    def get_status(self, session_id: str = "default", owner_id: str = "system") -> Dict[str, Any]:
+        sess = self.get_session(session_id, owner_id=owner_id)
+        return sess.get_status()
+
     async def stop_all(self):
-        for sess in self.sessions.values():
+        for sess in list(self.sessions.values()):
             await sess.stop()
         logger.info("All replay sessions stopped")
 

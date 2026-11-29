@@ -9,9 +9,9 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
       - DATABASE_URL=${DATABASE_URL:-sqlite:////app/data/algosphere.db}
-      - SECRET_KEY=${SECRET_KEY:-algosphere_dev_secret_key_please_override_in_production}
+      - SECRET_KEY=${SECRET_KEY:-algosphere_dev_default_key_only_for_local_testing_32ch}
       - LOCAL_PARQUET_DIR=/app/data-pipelines/sample_data
       - CORS_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000","capacitor://localhost","ionic://localhost"]
     volumes:

@@ -1,14 +1,19 @@
 import os
 from typing import List
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     LOG_LEVEL: str = "INFO"
-    SECRET_KEY: str = "algosphere_super_secret_jwt_key_change_in_production_32char"
+    SECRET_KEY: str = "algosphere_dev_default_key_only_for_local_testing_32ch"
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
+
+    # Storage Backend ("local" or "s3")
+    STORAGE_BACKEND: str = "local"
+    S3_DATASET_PREFIX: str = "historical/1m"
 
     # Database
     DATABASE_URL: str = "sqlite:///./algosphere.db"
@@ -45,6 +50,23 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore"
     )
+
+    @model_validator(mode="after")
+    def validate_production_secrets(self) -> "Settings":
+        is_prod = self.ENVIRONMENT.lower() in ["production", "prod"]
+        insecure_defaults = [
+            "algosphere_super_secret_jwt_key_change_in_production_32char",
+            "algosphere_dev_secret_key_please_override_in_production",
+            "algosphere_dev_default_key_only_for_local_testing_32ch",
+            "default", "secret", "changeme", "admin"
+        ]
+        if is_prod:
+            if not self.SECRET_KEY or self.SECRET_KEY.strip() in insecure_defaults or len(self.SECRET_KEY.strip()) < 32:
+                raise ValueError(
+                    "Production configuration error: SECRET_KEY must be a cryptographically secure "
+                    "string of at least 32 characters provided via environment variable. Default or weak secrets are rejected."
+                )
+        return self
 
 
 settings = Settings()
