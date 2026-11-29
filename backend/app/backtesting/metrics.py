@@ -1,33 +1,17 @@
 import math
 from typing import List, Dict, Any, Optional
-from backend.app.schemas.schemas import BacktestTradeSchema, EquityPoint
-
-# Standard trading periods per year (NSE: 375 mins/day, 252 trading days/year)
-PERIODS_PER_YEAR = {
-    "1m": 252 * 375,       # 94,500
-    "3m": int(252 * 125),  # 31,500
-    "5m": 252 * 75,        # 18,900
-    "15m": 252 * 25,       # 6,300
-    "30m": int(252 * 12.5),# 3,150
-    "1h": int(252 * 6.25), # 1,575
-    "1d": 252,             # 252
-}
-
-
-import math
-from typing import List, Dict, Any, Optional
 from datetime import datetime
 from backend.app.schemas.schemas import BacktestTradeSchema, EquityPoint
 
 # Standard trading periods per year (NSE: 375 mins/day, 252 trading days/year)
 PERIODS_PER_YEAR = {
-    "1m": 252 * 375,       # 94,500
-    "3m": int(252 * 125),  # 31,500
-    "5m": 252 * 75,        # 18,900
-    "15m": 252 * 25,       # 6,300
-    "30m": int(252 * 12.5),# 3,150
-    "1h": int(252 * 6.25), # 1,575
-    "1d": 252,             # 252
+    "1m": 252 * 375,        # 94,500
+    "3m": int(252 * 125),   # 31,500
+    "5m": 252 * 75,         # 18,900
+    "15m": 252 * 25,        # 6,300
+    "30m": int(252 * 12.5), # 3,150
+    "1h": int(252 * 6.25),  # 1,575
+    "1d": 252,              # 252
 }
 
 
