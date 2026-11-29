@@ -262,3 +262,207 @@ def test_zero_volatility_sharpe_ratio():
     metrics = MetricsCalculator.compute(100000.0, [], equity_series, timeframe="1m")
     assert metrics["sharpe_ratio"] == 0.0
     assert metrics["max_drawdown_pct"] == 0.0
+
+
+# ---------------- 6. Second-Pass Hardening & Security Tests ----------------
+def test_cross_user_paper_trading_tick_execution_protection():
+    from backend.app.config import settings
+
+    db = TestingSessionLocal()
+    user_a = User(id="user_tick_a", email="tick_a@test.com", full_name="User Tick A", hashed_password="pw")
+    user_b = User(id="user_tick_b", email="tick_b@test.com", full_name="User Tick B", hashed_password="pw")
+    db.add_all([user_a, user_b])
+    db.commit()
+
+    PaperTradingEngine.get_or_create_portfolio(db, "user_tick_a", default_capital=100000.0)
+    PaperTradingEngine.get_or_create_portfolio(db, "user_tick_b", default_capital=100000.0)
+
+    # User A places pending LIMIT BUY: 10 shares @ 1000.0
+    order_a = PaperTradingEngine.execute_simulated_order(
+        db, "user_tick_a",
+        OrderCreate(symbol="INFY", side="BUY", order_type="LIMIT", limit_price=1000.0, quantity=10),
+        current_market_price=1200.0
+    )
+    assert order_a.status == "PENDING"
+
+    # User B places pending LIMIT BUY: 10 shares @ 1100.0
+    order_b = PaperTradingEngine.execute_simulated_order(
+        db, "user_tick_b",
+        OrderCreate(symbol="INFY", side="BUY", order_type="LIMIT", limit_price=1100.0, quantity=10),
+        current_market_price=1200.0
+    )
+    assert order_b.status == "PENDING"
+    order_a_id = order_a.id
+    order_b_id = order_b.id
+    db.close()
+
+    token_b = create_access_token({"sub": "user_tick_b"})
+    headers_b = {"Authorization": f"Bearer {token_b}"}
+
+    # 1. User B tries to call internal /orders/process-ticks with arbitrary price -> 403 Forbidden!
+    res_b_tick = client.post(
+        "/api/v1/orders/process-ticks",
+        json={"symbol": "INFY", "price": 950.0},
+        headers=headers_b
+    )
+    assert res_b_tick.status_code == 403
+    assert "Forbidden" in res_b_tick.json()["detail"]
+
+    # 2. Trusted internal ingestion worker supplies X-Internal-Token -> 200 OK and executes pending orders
+    internal_headers = {"X-Internal-Token": settings.INTERNAL_INGESTION_SECRET}
+    res_internal = client.post(
+        "/api/v1/orders/process-ticks",
+        json={"symbol": "INFY", "price": 950.0, "source": "INTERNAL_FEED"},
+        headers=internal_headers
+    )
+    assert res_internal.status_code == 200
+    res_data = res_internal.json()
+    assert len(res_data) == 2  # Both User A and User B orders filled authoritatively
+
+    db = TestingSessionLocal()
+    refreshed_a = db.query(Order).filter(Order.id == order_a_id).first()
+    assert refreshed_a.status == "FILLED"
+    db.close()
+
+
+def test_system_session_ownership_bypass_closed():
+    from backend.app.market_data.replay import replay_manager
+
+    db = TestingSessionLocal()
+    user_sys_test = User(id="user_sys_test", email="sys_test@test.com", full_name="Sys Test", hashed_password="pw")
+    db.add(user_sys_test)
+    db.commit()
+    db.close()
+
+    token = create_access_token({"sub": "user_sys_test"})
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Ensure a system-owned session exists
+    system_sess = replay_manager.get_or_create_session("system_shared", owner_id="system")
+    assert system_sess.owner_id == "system"
+
+    # 1. User attempts to manipulate system session via API -> Must be 403 Forbidden
+    res_pause_sys = client.post(
+        "/api/v1/market/replay/control",
+        json={"action": "pause", "session_id": "system_shared"},
+        headers=headers
+    )
+    assert res_pause_sys.status_code == 403
+
+    # 2. User attempts to claim existing system session by requesting creation with that ID
+    with pytest.raises(PermissionError):
+        replay_manager.get_or_create_session("system_shared", owner_id="user_sys_test")
+
+
+@pytest.mark.asyncio
+async def test_websocket_replay_quote_isolation():
+    from backend.app.websocket.manager import ConnectionManager
+    from backend.app.schemas.schemas import MarketQuote
+    from unittest.mock import AsyncMock
+
+    cm = ConnectionManager()
+    ws_general = AsyncMock()
+    ws_session_1 = AsyncMock()
+    ws_session_2 = AsyncMock()
+
+    await cm.connect(ws_general)
+    await cm.connect(ws_session_1)
+    await cm.connect(ws_session_2)
+
+    cm.subscribe(ws_general, ["NIFTY50"])
+    cm.subscribe_replay(ws_session_1, "session_123")
+    cm.subscribe_replay(ws_session_2, "session_456")
+
+    # Broadcast replay quote for session_123
+    replay_quote = MarketQuote(
+        symbol="NIFTY50",
+        last_price=24500.0,
+        open=24400.0,
+        high=24550.0,
+        low=24380.0,
+        close=24500.0,
+        change=100.0,
+        change_pct=0.41,
+        volume=1000.0,
+        timestamp="2026-10-01 09:15:00",
+        is_replay=True,
+        session_id="session_123"
+    )
+    await cm.broadcast_quote(replay_quote)
+
+    # General subscriber and session_456 MUST NOT receive the replay quote for session_123
+    assert ws_session_1.send_json.called
+    sent_payload = ws_session_1.send_json.call_args[0][0]
+    assert sent_payload["type"] == "REPLAY_QUOTE_UPDATE"
+    assert sent_payload["session_id"] == "session_123"
+
+    assert not ws_general.send_json.called
+    assert not ws_session_2.send_json.called
+
+
+def test_s3_storage_provider_error_differentiation():
+    from backend.app.market_data.parquet_reader import S3StorageProvider
+    from unittest.mock import MagicMock
+
+    provider = S3StorageProvider(bucket="test-bucket")
+    mock_s3_fs = MagicMock()
+    provider.s3_fs = mock_s3_fs
+
+    # 1. AccessDenied error raises PermissionError
+    import pyarrow.parquet as pq
+    from unittest.mock import patch
+
+    with patch("pyarrow.parquet.read_table", side_effect=Exception("AccessDenied: Not authorized")):
+        with pytest.raises(PermissionError):
+            provider.read_table("NIFTY50", columns=["datetime"])
+
+    # 2. NoSuchKey error raises FileNotFoundError
+    with patch("pyarrow.parquet.read_table", side_effect=Exception("Path does not exist: NoSuchKey")):
+        with pytest.raises(FileNotFoundError):
+            provider.read_table("NIFTY50", columns=["datetime"])
+
+    # 3. Connection/IO error raises IOError
+    with patch("pyarrow.parquet.read_table", side_effect=Exception("Network timeout")):
+        with pytest.raises(IOError):
+            provider.read_table("NIFTY50", columns=["datetime"])
+
+
+def test_parquet_batch_streaming_with_native_timestamps():
+    import pyarrow as pa
+    from datetime import datetime, timezone
+
+    # Create PyArrow table with native timestamp[us] and timezone
+    dt1 = datetime(2026, 10, 1, 9, 15, tzinfo=timezone.utc)
+    dt2 = datetime(2026, 10, 1, 9, 16, tzinfo=timezone.utc)
+    data = {
+        "datetime": pa.array([dt1, dt2], type=pa.timestamp("us", tz="UTC")),
+        "open": [100.0, 102.0],
+        "high": [105.0, 106.0],
+        "low": [99.0, 101.0],
+        "close": [102.0, 104.0],
+        "volume": [1000, 1200],
+        "open_interest": [0, 0]
+    }
+    table = pa.Table.from_pydict(data)
+
+    class NativeTimestampProvider(MarketDataStorageProvider):
+        def read_table(self, symbol: str, columns, filters=None) -> pa.Table:
+            return table
+
+    candles = ParquetDataReader.load_candles("TEST_TS", storage_provider=NativeTimestampProvider())
+    assert len(candles) == 2
+    assert candles[0].timestamp == "2026-10-01 09:15:00"
+    assert candles[1].timestamp == "2026-10-01 09:16:00"
+
+
+def test_sharpe_ratio_computation_with_empty_trades_list():
+    # When trades list is empty, but an equity series is provided (e.g. passive benchmark)
+    equity_series = [
+        {"timestamp": f"2026-10-0{i+1} 09:15:00", "equity": 100000.0 + (i * 500.0)}
+        for i in range(8)
+    ]
+    metrics = MetricsCalculator.compute(100000.0, [], equity_series, timeframe="1d")
+    assert metrics["total_trades"] == 0
+    assert metrics["net_pnl"] == 3500.0
+    assert metrics["total_return_pct"] == 3.5
+    assert metrics["sharpe_ratio"] > 0.0
