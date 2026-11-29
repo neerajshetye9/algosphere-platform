@@ -1,0 +1,116 @@
+from typing import List, Optional
+from fastapi import APIRouter, Depends, Query, HTTPException
+from sqlalchemy.orm import Session
+from backend.app.database import get_db
+from backend.app.models.entities import Instrument
+from backend.app.schemas.schemas import InstrumentSchema, Candle, MarketQuote, ReplayControlRequest
+from backend.app.market_data.parquet_reader import ParquetDataReader
+from backend.app.market_data.replay import replay_manager
+from backend.app.indicators.engine import IndicatorEngine
+
+router = APIRouter(prefix="/market", tags=["Market Data"])
+
+DEFAULT_INSTRUMENTS = [
+    {"symbol": "NIFTY50", "name": "Nifty 50 Index", "exchange": "NSE", "asset_class": "INDEX", "tick_size": 0.05, "lot_size": 50},
+    {"symbol": "BANKNIFTY", "name": "Nifty Bank Index", "exchange": "NSE", "asset_class": "INDEX", "tick_size": 0.05, "lot_size": 15},
+    {"symbol": "RELIANCE", "name": "Reliance Industries Ltd", "exchange": "NSE", "asset_class": "EQUITY", "tick_size": 0.05, "lot_size": 1},
+    {"symbol": "TCS", "name": "Tata Consultancy Services Ltd", "exchange": "NSE", "asset_class": "EQUITY", "tick_size": 0.05, "lot_size": 1},
+    {"symbol": "INFY", "name": "Infosys Ltd", "exchange": "NSE", "asset_class": "EQUITY", "tick_size": 0.05, "lot_size": 1},
+    {"symbol": "HDFCBANK", "name": "HDFC Bank Ltd", "exchange": "NSE", "asset_class": "EQUITY", "tick_size": 0.05, "lot_size": 1},
+    {"symbol": "AAPL", "name": "Apple Inc.", "exchange": "NASDAQ", "asset_class": "EQUITY", "tick_size": 0.01, "lot_size": 1},
+    {"symbol": "TSLA", "name": "Tesla Inc.", "exchange": "NASDAQ", "asset_class": "EQUITY", "tick_size": 0.01, "lot_size": 1},
+]
+
+def seed_instruments_if_empty(db: Session):
+    count = db.query(Instrument).count()
+    if count == 0:
+        for item in DEFAULT_INSTRUMENTS:
+            inst = Instrument(**item)
+            db.add(inst)
+        db.commit()
+
+@router.get("/instruments", response_model=List[InstrumentSchema])
+def get_instruments(db: Session = Depends(get_db)):
+    seed_instruments_if_empty(db)
+    return db.query(Instrument).filter(Instrument.is_active == True).all()
+
+@router.get("/quotes", response_model=List[MarketQuote])
+def get_quotes(symbols: Optional[str] = Query(None, description="Comma separated symbols")):
+    target_symbols = symbols.split(",") if symbols else [i["symbol"] for i in DEFAULT_INSTRUMENTS]
+    quotes: List[MarketQuote] = []
+    
+    for s in target_symbols:
+        s_clean = s.strip().upper()
+        try:
+            candles = ParquetDataReader.load_candles(s_clean, limit=2)
+            if candles:
+                last_c = candles[-1]
+                prev_c = candles[-2] if len(candles) > 1 else last_c
+                chg = round(last_c.close - prev_c.close, 2)
+                chg_pct = round((chg / prev_c.close) * 100.0, 2) if prev_c.close else 0.0
+
+                quotes.append(
+                    MarketQuote(
+                        symbol=s_clean,
+                        last_price=last_c.close,
+                        open=last_c.open,
+                        high=last_c.high,
+                        low=last_c.low,
+                        close=last_c.close,
+                        change=chg,
+                        change_pct=chg_pct,
+                        volume=last_c.volume,
+                        timestamp=last_c.timestamp,
+                        is_replay=replay_manager.is_running
+                    )
+                )
+        except Exception:
+            continue
+            
+    return quotes
+
+@router.get("/candles", response_model=List[Candle])
+def get_candles(
+    symbol: str = Query(..., description="Instrument symbol (e.g., NIFTY50)"),
+    timeframe: str = Query("5m", description="Timeframe: 1m, 5m, 15m, 30m, 1h, 1d"),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    limit: Optional[int] = Query(500, description="Max candles to return")
+):
+    try:
+        return ParquetDataReader.load_candles(
+            symbol=symbol.upper(),
+            start_date=start_date,
+            end_date=end_date,
+            timeframe=timeframe,
+            limit=limit
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Dataset for symbol '{symbol}' not found")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.post("/replay/control")
+async def control_replay(req: ReplayControlRequest):
+    act = req.action.lower()
+    if act == "start":
+        sym = req.symbol or "NIFTY50"
+        spd = req.speed or 2.0
+        tf = req.timeframe or "1m"
+        await replay_manager.start(sym, req.start_date, spd, tf)
+        return {"status": "started", "symbol": sym, "speed": spd, "timeframe": tf}
+    elif act == "pause":
+        await replay_manager.pause()
+        return {"status": "paused"}
+    elif act == "resume":
+        await replay_manager.resume()
+        return {"status": "resumed"}
+    elif act == "stop":
+        await replay_manager.stop()
+        return {"status": "stopped"}
+    elif act == "set_speed":
+        spd = req.speed or 1.0
+        replay_manager.set_speed(spd)
+        return {"status": "speed_updated", "speed": spd}
+    else:
+        raise HTTPException(status_code=400, detail="Invalid replay action")
