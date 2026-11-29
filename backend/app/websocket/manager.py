@@ -1,4 +1,4 @@
-from typing import List, Dict, Set
+from typing import List, Dict, Set, Tuple
 from fastapi import WebSocket
 from backend.app.schemas.schemas import MarketQuote
 from backend.app.core.logging import logger
@@ -7,19 +7,23 @@ class ConnectionManager:
     def __init__(self):
         # Active connections
         self.active_connections: List[WebSocket] = []
+        # websocket -> verified user_id
+        self.connection_users: Dict[WebSocket, str] = {}
         # symbol -> Set of WebSockets
         self.subscriptions: Dict[str, Set[WebSocket]] = {}
         # session_id -> Set of WebSockets for replay data isolation
         self.replay_subscriptions: Dict[str, Set[WebSocket]] = {}
 
-    async def connect(self, websocket: WebSocket):
+    async def connect(self, websocket: WebSocket, user_id: str):
         await websocket.accept()
         self.active_connections.append(websocket)
-        logger.info(f"WebSocket client connected. Active connections: {len(self.active_connections)}")
+        self.connection_users[websocket] = user_id
+        logger.info(f"WebSocket client authenticated & connected (user: {user_id}). Active: {len(self.active_connections)}")
 
     def disconnect(self, websocket: WebSocket):
         if websocket in self.active_connections:
             self.active_connections.remove(websocket)
+        self.connection_users.pop(websocket, None)
         for symbol, subs in self.subscriptions.items():
             subs.discard(websocket)
         for session_id, subs in self.replay_subscriptions.items():
@@ -40,11 +44,26 @@ class ConnectionManager:
             if s_clean in self.subscriptions:
                 self.subscriptions[s_clean].discard(websocket)
 
-    def subscribe_replay(self, websocket: WebSocket, session_id: str):
+    def subscribe_replay(self, websocket: WebSocket, session_id: str) -> Tuple[bool, str]:
+        user_id = self.connection_users.get(websocket)
+        if not user_id:
+            return False, "Unauthenticated WebSocket connection"
+
+        # Lazy import to avoid circular dependency
+        from backend.app.market_data.replay import replay_manager
+        try:
+            sess = replay_manager.get_session(session_id, owner_id=user_id)
+        except KeyError:
+            return False, f"Replay session '{session_id}' not found"
+        except PermissionError:
+            logger.warning(f"Unauthorized replay WebSocket subscription attempt: user '{user_id}' on session '{session_id}'")
+            return False, f"Unauthorized: Replay session '{session_id}' is owned by another user"
+
         if session_id not in self.replay_subscriptions:
             self.replay_subscriptions[session_id] = set()
         self.replay_subscriptions[session_id].add(websocket)
-        logger.info(f"Client subscribed to replay session: {session_id}")
+        logger.info(f"User '{user_id}' subscribed to replay session: {session_id}")
+        return True, f"Subscribed to replay session '{session_id}'"
 
     def unsubscribe_replay(self, websocket: WebSocket, session_id: str):
         if session_id in self.replay_subscriptions:

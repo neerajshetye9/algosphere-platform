@@ -1,10 +1,12 @@
 import asyncio
+from typing import Optional
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from backend.app.config import settings
 from backend.app.database import engine, Base, SessionLocal
 from backend.app.core.logging import logger
+from backend.app.core.security import decode_access_token, verify_cognito_token
 from backend.app.websocket.manager import ws_manager
 from backend.app.market_data.replay import replay_manager
 from backend.app.api.routes.market import seed_instruments_if_empty
@@ -84,8 +86,44 @@ def health_check():
 
 
 @app.websocket("/ws/market")
-async def websocket_market_endpoint(websocket: WebSocket):
-    await ws_manager.connect(websocket)
+async def websocket_market_endpoint(
+    websocket: WebSocket,
+    token: Optional[str] = Query(None)
+):
+    # Authenticate WebSocket connection via verified access token
+    auth_token = token
+    if not auth_token:
+        auth_header = websocket.headers.get("authorization")
+        if auth_header and auth_header.startswith("Bearer "):
+            auth_token = auth_header.split(" ")[1]
+        elif "token" in websocket.query_params:
+            auth_token = websocket.query_params["token"]
+        elif "access_token" in websocket.query_params:
+            auth_token = websocket.query_params["access_token"]
+
+    if not auth_token:
+        logger.warning("Rejecting unauthenticated WebSocket connection: token missing")
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    try:
+        if settings.USE_COGNITO:
+            payload = verify_cognito_token(auth_token)
+            user_id = payload.get("sub") or payload.get("cognito:username")
+        else:
+            payload = decode_access_token(auth_token)
+            user_id = payload.get("sub")
+
+        if not user_id:
+            logger.warning("Rejecting WebSocket connection: invalid sub claim")
+            await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+            return
+    except Exception as e:
+        logger.warning(f"Rejecting WebSocket connection: authentication failed ({e})")
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    await ws_manager.connect(websocket, user_id=str(user_id))
     try:
         while True:
             data = await websocket.receive_json()
@@ -99,11 +137,27 @@ async def websocket_market_endpoint(websocket: WebSocket):
             elif action == "subscribe_replay":
                 session_id = data.get("session_id")
                 if session_id:
-                    ws_manager.subscribe_replay(websocket, str(session_id))
+                    success, msg = ws_manager.subscribe_replay(websocket, str(session_id))
+                    if not success:
+                        await websocket.send_json({
+                            "type": "ERROR",
+                            "error": "UNAUTHORIZED_REPLAY_SUBSCRIPTION",
+                            "message": msg
+                        })
+                    else:
+                        await websocket.send_json({
+                            "type": "SUBSCRIBED_REPLAY",
+                            "session_id": str(session_id),
+                            "message": msg
+                        })
             elif action == "unsubscribe_replay":
                 session_id = data.get("session_id")
                 if session_id:
                     ws_manager.unsubscribe_replay(websocket, str(session_id))
+                    await websocket.send_json({
+                        "type": "UNSUBSCRIBED_REPLAY",
+                        "session_id": str(session_id)
+                    })
             elif action == "ping":
                 await websocket.send_json({"type": "pong"})
     except WebSocketDisconnect:
