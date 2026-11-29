@@ -72,7 +72,9 @@ Resources:
                   - sqs:SendMessage
                   - sqs:ReceiveMessage
                   - sqs:DeleteMessage
-                Resource: !GetAtt MarketDataQueue.Arn
+                Resource:
+                  - !GetAtt MarketDataQueue.Arn
+                  - !GetAtt MarketDataDeadLetterQueue.Arn
               - Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
@@ -83,6 +85,13 @@ Resources:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                 Resource: 'arn:aws:logs:*:*:*'
+
+  BackendInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Path: '/'
+      Roles:
+        - !Ref BackendInstanceRole
 
   # 3. Cognito User Pool & App Client
   CognitoUserPool:
@@ -148,12 +157,21 @@ Resources:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
 
-  # 10. SQS Ingestion Queue
+  # 10. SQS Ingestion Queue & Dead-Letter Queue
+  MarketDataDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: 'algosphere-market-ticks-dlq'
+      MessageRetentionPeriod: 1209600
+
   MarketDataQueue:
     Type: AWS::SQS::Queue
     Properties:
       QueueName: 'algosphere-market-ticks'
       VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt MarketDataDeadLetterQueue.Arn
+        maxReceiveCount: 5
 
   # 15. CloudWatch Logs
   BackendLogGroup:
@@ -167,9 +185,13 @@ Outputs:
     Value: !Ref CognitoUserPool
   CognitoAppClientId:
     Value: !Ref CognitoAppClient
+  BackendInstanceProfileArn:
+    Value: !GetAtt BackendInstanceProfile.Arn
   DynamoDBTableName:
     Value: !Ref PortfolioStateTable
   S3BucketName:
     Value: !Ref MarketDataBucket
   SQSQueueUrl:
     Value: !Ref MarketDataQueue
+  SQSDLQQueueUrl:
+    Value: !Ref MarketDataDeadLetterQueue
