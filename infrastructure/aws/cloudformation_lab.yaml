@@ -10,18 +10,22 @@ Parameters:
     Type: String
     Default: 'admin'
     Description: 'Aurora MySQL Master Username'
+  AllowedIngressCidr:
+    Type: String
+    Default: '10.0.0.0/16'
+    Description: 'CIDR block permitted to reach backend port 8000 (ALB or VPC CIDR; do not expose 0.0.0.0/0 directly)'
 
 Resources:
   # 1. Security Groups
   BackendSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: 'Allow HTTP/WebSocket ingress to FastAPI on EC2'
+      GroupDescription: 'Allow HTTP/WebSocket ingress to FastAPI from ALB or VPC CIDR'
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 8000
           ToPort: 8000
-          CidrIp: 0.0.0.0/0
+          CidrIp: !Ref AllowedIngressCidr
 
   DatabaseSecurityGroup:
     Type: AWS::EC2::SecurityGroup
