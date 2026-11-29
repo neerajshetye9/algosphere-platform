@@ -1,6 +1,6 @@
 import os
 from abc import ABC, abstractmethod
-from typing import List, Optional, Dict, Tuple, Any
+from typing import List, Optional, Dict, Tuple, Any, Iterator
 from datetime import datetime, timezone
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -12,6 +12,18 @@ from backend.app.core.logging import logger
 
 
 class MarketDataStorageProvider(ABC):
+    def iter_batches(
+        self,
+        symbol: str,
+        columns: List[str],
+        batch_size: int = 65536,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None
+    ) -> Iterator[pa.RecordBatch]:
+        """Streams RecordBatch chunks without full dataset materialization."""
+        table = self.read_table(symbol=symbol, columns=columns)
+        yield from table.to_batches()
+
     @abstractmethod
     def read_table(
         self,
@@ -19,8 +31,43 @@ class MarketDataStorageProvider(ABC):
         columns: List[str],
         filters: Optional[List[Tuple[str, str, Any]]] = None
     ) -> pa.Table:
-        """Reads Parquet data for symbol with column projection and date filtering."""
+        """Reads Parquet data for symbol with column projection (legacy batch path)."""
         pass
+
+
+def _prune_row_groups(
+    pf: pq.ParquetFile,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None
+) -> Optional[List[int]]:
+    """
+    Evaluates Parquet row group column statistics to prune row groups outside the requested date range,
+    avoiding reading unnecessary data chunks from disk or S3.
+    """
+    if not start_date and not end_date:
+        return None
+    start_ts = f"{start_date} 00:00:00" if start_date else None
+    end_ts = f"{end_date} 23:59:59" if end_date else None
+
+    selected: List[int] = []
+    for rg_idx in range(pf.num_row_groups):
+        rg_meta = pf.metadata.row_group(rg_idx)
+        dt_stats = None
+        for c_idx in range(rg_meta.num_columns):
+            col_meta = rg_meta.column(c_idx)
+            if col_meta.path_in_schema == "datetime" and col_meta.statistics:
+                dt_stats = col_meta.statistics
+                break
+
+        if dt_stats and dt_stats.has_min_max:
+            rg_min = ParquetDataReader._normalize_timestamp(dt_stats.min)
+            rg_max = ParquetDataReader._normalize_timestamp(dt_stats.max)
+            if rg_min and end_ts and rg_min > end_ts:
+                continue
+            if rg_max and start_ts and rg_max < start_ts:
+                continue
+        selected.append(rg_idx)
+    return selected
 
 
 class LocalStorageProvider(MarketDataStorageProvider):
@@ -33,6 +80,33 @@ class LocalStorageProvider(MarketDataStorageProvider):
                 if f.startswith(symbol) and f.endswith(".parquet"):
                     return os.path.join(settings.LOCAL_PARQUET_DIR, f)
         raise FileNotFoundError(f"Parquet dataset for '{symbol}' not found in {settings.LOCAL_PARQUET_DIR}")
+
+    def get_parquet_file(self, symbol: str) -> Tuple[pq.ParquetFile, str]:
+        path = self.get_dataset_path(symbol)
+        try:
+            return pq.ParquetFile(path), path
+        except FileNotFoundError:
+            raise
+        except Exception as e:
+            err_msg = str(e).lower()
+            if "permission" in err_msg or "access" in err_msg:
+                raise PermissionError(f"Access denied reading Parquet dataset for '{symbol}' at {path}: {e}") from e
+            elif "not found" in err_msg or "does not exist" in err_msg:
+                raise FileNotFoundError(f"Parquet dataset for '{symbol}' not found at {path}: {e}") from e
+            else:
+                raise IOError(f"I/O error opening Parquet dataset for '{symbol}' at {path}: {e}") from e
+
+    def iter_batches(
+        self,
+        symbol: str,
+        columns: List[str],
+        batch_size: int = 65536,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None
+    ) -> Iterator[pa.RecordBatch]:
+        pf, _ = self.get_parquet_file(symbol)
+        row_groups = _prune_row_groups(pf, start_date, end_date)
+        yield from pf.iter_batches(batch_size=batch_size, columns=columns, row_groups=row_groups)
 
     def read_table(
         self,
@@ -59,6 +133,35 @@ class S3StorageProvider(MarketDataStorageProvider):
         except Exception as e:
             logger.warning(f"Could not initialize PyArrow S3FileSystem: {e}")
             self.s3_fs = None
+
+    def get_parquet_file(self, symbol: str) -> Tuple[pq.ParquetFile, str]:
+        if not self.s3_fs:
+            raise RuntimeError("S3 storage provider unavailable: S3FileSystem not initialized")
+
+        s3_path = f"{self.bucket}/{self.prefix}/{symbol}_1m.parquet" if self.prefix else f"{self.bucket}/{symbol}_1m.parquet"
+        try:
+            return pq.ParquetFile(s3_path, filesystem=self.s3_fs), s3_path
+        except Exception as e:
+            err_msg = str(e).lower()
+            logger.error(f"S3 Parquet open error for {s3_path}: {e}")
+            if "accessdenied" in err_msg or "forbidden" in err_msg or "permission" in err_msg:
+                raise PermissionError(f"Access denied reading S3 object '{s3_path}': {e}") from e
+            elif "nosuchkey" in err_msg or "not found" in err_msg or "does not exist" in err_msg:
+                raise FileNotFoundError(f"S3 Parquet object '{s3_path}' not found: {e}") from e
+            else:
+                raise IOError(f"I/O error opening S3 Parquet object '{s3_path}': {e}") from e
+
+    def iter_batches(
+        self,
+        symbol: str,
+        columns: List[str],
+        batch_size: int = 65536,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None
+    ) -> Iterator[pa.RecordBatch]:
+        pf, _ = self.get_parquet_file(symbol)
+        row_groups = _prune_row_groups(pf, start_date, end_date)
+        yield from pf.iter_batches(batch_size=batch_size, columns=columns, row_groups=row_groups)
 
     def read_table(
         self,
@@ -146,40 +249,40 @@ class ParquetDataReader:
         Reads Parquet data via storage provider, applying projection pushdown,
         strict financial data validation, deduplication, and NSE session-anchored resampling.
         Processes data in streaming batches to avoid full memory duplication.
+        Never calls pq.read_table() on the streaming execution path.
         """
         provider = storage_provider or get_storage_provider()
         columns = ["datetime", "open", "high", "low", "close", "volume", "open_interest"]
 
-        # Date filtering pushdown
-        filters = []
-        if start_date:
-            filters.append(("datetime", ">=", f"{start_date} 00:00:00"))
-        if end_date:
-            filters.append(("datetime", "<=", f"{end_date} 23:59:59"))
-
-        table = provider.read_table(symbol=symbol.upper(), columns=columns, filters=filters if filters else None)
-
-        # Sort chronologically by datetime
-        table = table.sort_by([("datetime", "ascending")])
-
-        col_names = table.column_names
-        dt_idx = col_names.index("datetime") if "datetime" in col_names else -1
-        o_idx = col_names.index("open") if "open" in col_names else -1
-        h_idx = col_names.index("high") if "high" in col_names else -1
-        l_idx = col_names.index("low") if "low" in col_names else -1
-        c_idx = col_names.index("close") if "close" in col_names else -1
-        v_idx = col_names.index("volume") if "volume" in col_names else -1
-        oi_idx = col_names.index("open_interest") if "open_interest" in col_names else -1
-
-        if dt_idx == -1 or o_idx == -1 or h_idx == -1 or l_idx == -1 or c_idx == -1 or v_idx == -1:
-            raise ValueError(f"Parquet table for '{symbol}' missing required OHLCV columns: {col_names}")
+        # Date filtering pushdown bounds
+        start_bound = f"{start_date} 00:00:00" if start_date else None
+        end_bound = f"{end_date} 23:59:59" if end_date else None
 
         raw_candles: List[Candle] = []
         seen_timestamps = set()
         invalid_count = 0
+        last_timestamp = None
+        needs_sort = False
 
-        # Stream record batches to avoid full memory dictionary materialization
-        for batch in table.to_batches():
+        # Stream batches directly from ParquetFile via storage provider (never calling pq.read_table)
+        for batch in provider.iter_batches(
+            symbol=symbol.upper(),
+            columns=columns,
+            start_date=start_date,
+            end_date=end_date
+        ):
+            col_names = batch.schema.names
+            dt_idx = col_names.index("datetime") if "datetime" in col_names else -1
+            o_idx = col_names.index("open") if "open" in col_names else -1
+            h_idx = col_names.index("high") if "high" in col_names else -1
+            l_idx = col_names.index("low") if "low" in col_names else -1
+            c_idx = col_names.index("close") if "close" in col_names else -1
+            v_idx = col_names.index("volume") if "volume" in col_names else -1
+            oi_idx = col_names.index("open_interest") if "open_interest" in col_names else -1
+
+            if dt_idx == -1 or o_idx == -1 or h_idx == -1 or l_idx == -1 or c_idx == -1 or v_idx == -1:
+                raise ValueError(f"Parquet batch for '{symbol}' missing required OHLCV columns: {col_names}")
+
             dt_col = batch.column(dt_idx)
             open_col = batch.column(o_idx)
             high_col = batch.column(h_idx)
@@ -195,13 +298,12 @@ class ParquetDataReader:
                     invalid_count += 1
                     continue
 
-                if ts_clean in seen_timestamps:
+                if start_bound and ts_clean < start_bound:
+                    continue
+                if end_bound and ts_clean > end_bound:
                     continue
 
-                # In-memory range filter in case pushdown filters were bypassed
-                if start_date and ts_clean < f"{start_date} 00:00:00":
-                    continue
-                if end_date and ts_clean > f"{end_date} 23:59:59":
+                if ts_clean in seen_timestamps:
                     continue
 
                 try:
@@ -234,6 +336,11 @@ class ParquetDataReader:
                             oi_val = None
 
                 seen_timestamps.add(ts_clean)
+
+                if last_timestamp and ts_clean < last_timestamp:
+                    needs_sort = True
+                last_timestamp = ts_clean
+
                 raw_candles.append(
                     Candle(
                         timestamp=ts_clean,
@@ -245,6 +352,19 @@ class ParquetDataReader:
                         open_interest=oi_val
                     )
                 )
+
+        if invalid_count > 0:
+            logger.warning(f"Filtered out {invalid_count} corrupted or invalid candle bars for {symbol}")
+
+        if needs_sort:
+            raw_candles.sort(key=lambda c: c.timestamp)
+
+        # Resample into requested timeframe
+        resampled = cls._resample(raw_candles, timeframe)
+
+        if limit and len(resampled) > limit:
+            return resampled[-limit:]
+        return resampled
 
         if invalid_count > 0:
             logger.warning(f"Filtered out {invalid_count} corrupted or invalid candle bars for {symbol}")
