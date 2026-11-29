@@ -96,6 +96,14 @@ async def websocket_market_endpoint(websocket: WebSocket):
             elif action == "unsubscribe":
                 symbols = data.get("symbols", [])
                 ws_manager.unsubscribe(websocket, symbols)
+            elif action == "subscribe_replay":
+                session_id = data.get("session_id")
+                if session_id:
+                    ws_manager.subscribe_replay(websocket, str(session_id))
+            elif action == "unsubscribe_replay":
+                session_id = data.get("session_id")
+                if session_id:
+                    ws_manager.unsubscribe_replay(websocket, str(session_id))
             elif action == "ping":
                 await websocket.send_json({"type": "pong"})
     except WebSocketDisconnect:

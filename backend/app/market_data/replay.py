@@ -125,7 +125,8 @@ class ReplaySession:
                 change_pct=change_pct,
                 volume=candle.volume,
                 timestamp=candle.timestamp,
-                is_replay=True
+                is_replay=True,
+                session_id=self.session_id
             )
 
             # Broadcast to session subscribers
@@ -150,14 +151,16 @@ class MarketReplayManager:
     def __init__(self):
         self.sessions: Dict[str, ReplaySession] = {}
         self.global_subscribers: List[Callable[[MarketQuote], Any]] = []
-        # Create system default session for backward compatibility
-        self.get_or_create_session("default", owner_id="system")
 
     def get_or_create_session(self, session_id: str, owner_id: Optional[str] = None, user_id: Optional[str] = None) -> ReplaySession:
-        owner = owner_id or user_id or "system"
+        owner = owner_id or user_id
+        if not owner:
+            raise PermissionError("Authenticated owner_id is required to access or create a replay session")
+
         if session_id in self.sessions:
             sess = self.sessions[session_id]
-            if sess.owner_id != owner and owner != "system" and sess.owner_id != "system":
+            # Strict ownership: ordinary users cannot access another user's session or system sessions
+            if sess.owner_id != owner:
                 raise PermissionError(f"User '{owner}' is not authorized to access session '{session_id}'")
             return sess
 
@@ -180,26 +183,34 @@ class MarketReplayManager:
         if session_id not in self.sessions:
             raise KeyError(f"Replay session '{session_id}' not found")
         sess = self.sessions[session_id]
-        if sess.owner_id != owner_id and owner_id != "system" and sess.owner_id != "system":
+        if sess.owner_id != owner_id:
             raise PermissionError(f"User '{owner_id}' is not authorized to access session '{session_id}'")
         return sess
 
     # Properties delegating to default session for backward compatibility
     @property
     def is_running(self) -> bool:
-        return self.get_or_create_session("default", owner_id="system").is_running
+        if "default" in self.sessions:
+            return self.sessions["default"].is_running
+        return False
 
     @property
     def is_paused(self) -> bool:
-        return self.get_or_create_session("default", owner_id="system").is_paused
+        if "default" in self.sessions:
+            return self.sessions["default"].is_paused
+        return False
 
     @property
     def current_symbol(self) -> str:
-        return self.get_or_create_session("default", owner_id="system").current_symbol
+        if "default" in self.sessions:
+            return self.sessions["default"].current_symbol
+        return "NIFTY50"
 
     @property
     def speed(self) -> float:
-        return self.get_or_create_session("default", owner_id="system").speed
+        if "default" in self.sessions:
+            return self.sessions["default"].speed
+        return 1.0
 
     def subscribe(self, callback: Callable[[MarketQuote], Any]):
         if callback not in self.global_subscribers:
