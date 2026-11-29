@@ -38,6 +38,15 @@ def get_orders(current_user: User = Depends(get_current_user), db: Session = Dep
     orders = db.query(Order).filter(Order.user_id == current_user.id).order_by(Order.created_at.desc()).all()
     return [OrderResponse.model_validate(o) for o in orders]
 
+@router.delete("/orders/{order_id}", response_model=OrderResponse)
+def cancel_order(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    order = PaperTradingEngine.cancel_order(db=db, user_id=current_user.id, order_id=order_id)
+    return OrderResponse.model_validate(order)
+
 @router.get("/trades", response_model=List[TradeResponse])
 def get_trades(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     trades = db.query(Trade).filter(Trade.user_id == current_user.id).order_by(Trade.executed_at.desc()).all()

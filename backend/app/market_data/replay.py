@@ -5,8 +5,17 @@ from backend.app.schemas.schemas import Candle, MarketQuote
 from backend.app.market_data.parquet_reader import ParquetDataReader
 from backend.app.core.logging import logger
 
-class MarketReplayManager:
-    def __init__(self):
+import asyncio
+from typing import Dict, List, Optional, Callable, Any
+from datetime import datetime
+from backend.app.schemas.schemas import Candle, MarketQuote
+from backend.app.market_data.parquet_reader import ParquetDataReader
+from backend.app.core.logging import logger
+
+class ReplaySession:
+    def __init__(self, session_id: str, user_id: Optional[str] = None):
+        self.session_id: str = session_id
+        self.user_id: Optional[str] = user_id
         self.is_running: bool = False
         self.is_paused: bool = False
         self.current_symbol: str = "NIFTY50"
@@ -14,7 +23,7 @@ class MarketReplayManager:
         self.speed: float = 1.0  # seconds per candle = 1.0 / speed
         self.candles: List[Candle] = []
         self.current_index: int = 0
-        self.subscribers: List[Callable[[MarketQuote], None]] = []
+        self.subscribers: List[Callable[[MarketQuote], Any]] = []
         self._task: Optional[asyncio.Task] = None
 
     def load_dataset(self, symbol: str, start_date: Optional[str] = None, timeframe: str = "1m"):
@@ -26,7 +35,7 @@ class MarketReplayManager:
             timeframe=timeframe
         )
         self.current_index = 0
-        logger.info(f"Loaded {len(self.candles)} replay candles for {symbol} ({timeframe})")
+        logger.info(f"Loaded {len(self.candles)} replay candles for {symbol} ({timeframe}) in session {self.session_id}")
 
     async def start(self, symbol: str, start_date: Optional[str] = None, speed: float = 2.0, timeframe: str = "1m"):
         await self.stop()
@@ -35,15 +44,15 @@ class MarketReplayManager:
         self.is_running = True
         self.is_paused = False
         self._task = asyncio.create_task(self._replay_loop())
-        logger.info(f"Replay started for {symbol} at {self.speed}x speed")
+        logger.info(f"Replay started for {symbol} in session {self.session_id} at {self.speed}x speed")
 
     async def pause(self):
         self.is_paused = True
-        logger.info("Replay paused")
+        logger.info(f"Replay paused in session {self.session_id}")
 
     async def resume(self):
         self.is_paused = False
-        logger.info("Replay resumed")
+        logger.info(f"Replay resumed in session {self.session_id}")
 
     async def stop(self):
         self.is_running = False
@@ -55,17 +64,17 @@ class MarketReplayManager:
             except asyncio.CancelledError:
                 pass
         self._task = None
-        logger.info("Replay stopped")
+        logger.info(f"Replay stopped in session {self.session_id}")
 
     def set_speed(self, speed: float):
         self.speed = max(0.1, min(speed, 50.0))
-        logger.info(f"Replay speed set to {self.speed}x")
+        logger.info(f"Replay speed set to {self.speed}x in session {self.session_id}")
 
-    def subscribe(self, callback: Callable[[MarketQuote], None]):
+    def subscribe(self, callback: Callable[[MarketQuote], Any]):
         if callback not in self.subscribers:
             self.subscribers.append(callback)
 
-    def unsubscribe(self, callback: Callable[[MarketQuote], None]):
+    def unsubscribe(self, callback: Callable[[MarketQuote], Any]):
         if callback in self.subscribers:
             self.subscribers.remove(callback)
 
@@ -94,7 +103,7 @@ class MarketReplayManager:
                 is_replay=True
             )
 
-            # Broadcast to subscribers
+            # Broadcast to session subscribers
             for sub in list(self.subscribers):
                 try:
                     if asyncio.iscoroutinefunction(sub):
@@ -109,7 +118,82 @@ class MarketReplayManager:
             await asyncio.sleep(delay)
 
         self.is_running = False
-        logger.info(f"Replay finished for {self.current_symbol}")
+        logger.info(f"Replay finished for {self.current_symbol} in session {self.session_id}")
+
+
+class MarketReplayManager:
+    def __init__(self):
+        self.sessions: Dict[str, ReplaySession] = {}
+        self.global_subscribers: List[Callable[[MarketQuote], Any]] = []
+        # Create default session for backward compatibility
+        self.get_or_create_session("default")
+
+    def get_or_create_session(self, session_id: str, user_id: Optional[str] = None) -> ReplaySession:
+        if session_id not in self.sessions:
+            sess = ReplaySession(session_id=session_id, user_id=user_id)
+            # Forward session events to global subscribers
+            async def forward_quote(quote: MarketQuote):
+                for g_sub in list(self.global_subscribers):
+                    try:
+                        if asyncio.iscoroutinefunction(g_sub):
+                            await g_sub(quote)
+                        else:
+                            g_sub(quote)
+                    except Exception as e:
+                        logger.error(f"Error in global replay subscriber callback: {e}")
+            sess.subscribe(forward_quote)
+            self.sessions[session_id] = sess
+        return self.sessions[session_id]
+
+    # Properties delegating to default session for backward compatibility
+    @property
+    def is_running(self) -> bool:
+        return self.get_or_create_session("default").is_running
+
+    @property
+    def is_paused(self) -> bool:
+        return self.get_or_create_session("default").is_paused
+
+    @property
+    def current_symbol(self) -> str:
+        return self.get_or_create_session("default").current_symbol
+
+    @property
+    def speed(self) -> float:
+        return self.get_or_create_session("default").speed
+
+    def subscribe(self, callback: Callable[[MarketQuote], Any]):
+        if callback not in self.global_subscribers:
+            self.global_subscribers.append(callback)
+
+    def unsubscribe(self, callback: Callable[[MarketQuote], Any]):
+        if callback in self.global_subscribers:
+            self.global_subscribers.remove(callback)
+
+    async def start(self, symbol: str, start_date: Optional[str] = None, speed: float = 2.0, timeframe: str = "1m", session_id: str = "default"):
+        sess = self.get_or_create_session(session_id)
+        await sess.start(symbol, start_date, speed, timeframe)
+
+    async def pause(self, session_id: str = "default"):
+        sess = self.get_or_create_session(session_id)
+        await sess.pause()
+
+    async def resume(self, session_id: str = "default"):
+        sess = self.get_or_create_session(session_id)
+        await sess.resume()
+
+    async def stop(self, session_id: str = "default"):
+        sess = self.get_or_create_session(session_id)
+        await sess.stop()
+
+    def set_speed(self, speed: float, session_id: str = "default"):
+        sess = self.get_or_create_session(session_id)
+        sess.set_speed(speed)
+
+    async def stop_all(self):
+        for sess in self.sessions.values():
+            await sess.stop()
+        logger.info("All replay sessions stopped")
 
 # Global singleton
 replay_manager = MarketReplayManager()

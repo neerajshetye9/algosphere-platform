@@ -22,6 +22,7 @@ export default function DashboardPage() {
   const [trades, setTrades] = useState<any[]>([]);
   const [activeTab, setActiveTab] = useState<'POSITIONS' | 'ORDERS' | 'TRADES'>('POSITIONS');
   const [isOrderModalOpen, setIsOrderModalOpen] = useState(false);
+  const [orderModalSide, setOrderModalSide] = useState<'BUY' | 'SELL'>('BUY');
   const [loadingChart, setLoadingChart] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -240,14 +241,20 @@ export default function DashboardPage() {
             {/* Quick Paper Trade Trigger Buttons */}
             <div className="flex items-center space-x-2">
               <button
-                onClick={() => setIsOrderModalOpen(true)}
+                onClick={() => {
+                  setOrderModalSide('BUY');
+                  setIsOrderModalOpen(true);
+                }}
                 className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-500/20 transition flex items-center space-x-1"
               >
                 <span>BUY</span>
                 <span className="font-mono text-[10px] opacity-80">₹{currentQuote.last_price?.toFixed(2)}</span>
               </button>
               <button
-                onClick={() => setIsOrderModalOpen(true)}
+                onClick={() => {
+                  setOrderModalSide('SELL');
+                  setIsOrderModalOpen(true);
+                }}
                 className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-md shadow-rose-500/20 transition flex items-center space-x-1"
               >
                 <span>SELL</span>
@@ -432,6 +439,7 @@ export default function DashboardPage() {
         lastPrice={currentQuote.last_price || 100}
         availableCash={portfolio?.available_cash || 1000000}
         onOrderSuccess={refreshUserData}
+        initialSide={orderModalSide}
       />
 
     </div>

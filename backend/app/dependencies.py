@@ -49,5 +49,18 @@ def get_current_user(
             raise UnauthorizedException("User not found or inactive")
 
         return user
+    except UnauthorizedException:
+        raise
     except Exception as e:
         raise UnauthorizedException(f"Invalid credentials: {str(e)}")
+
+
+def get_current_user_optional(
+    db: Session = Depends(get_db),
+    token: str = Depends(oauth2_scheme),
+    authorization: str = Header(None)
+) -> User | None:
+    try:
+        return get_current_user(db, token, authorization)
+    except Exception:
+        return None

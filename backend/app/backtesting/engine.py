@@ -96,13 +96,17 @@ class BacktestEngine:
 
             # 2. Check Intraday Stop-Loss or Target during current candle
             if position_qty > 0:
-                # Stop Loss check
                 sl_price = entry_price * (1.0 - (strategy.stop_loss_pct / 100.0))
                 target_price = entry_price * (1.0 + (strategy.target_pct / 100.0))
 
-                if current_candle.low <= sl_price:
-                    # Intraday Stop Loss hit
-                    exit_p = cost_model.calculate_execution_price(sl_price, "SELL")
+                sl_hit = current_candle.low <= sl_price
+                target_hit = current_candle.high >= target_price
+
+                # If both SL and Target are within candle range (collision), prioritize Stop Loss
+                if sl_hit and target_hit:
+                    # Intraday collision: Conservative worst-case execution executes Stop Loss
+                    fill_basis = current_candle.open if current_candle.open <= sl_price else sl_price
+                    exit_p = cost_model.calculate_execution_price(fill_basis, "SELL")
                     charges = cost_model.calculate_charges(position_qty, exit_p)
                     cash += (position_qty * exit_p) - charges
                     net_pnl = ((exit_p - entry_price) * position_qty) - entry_charges - charges
@@ -124,9 +128,35 @@ class BacktestEngine:
                     position_qty = 0
                     entry_price = 0.0
 
-                elif current_candle.high >= target_price:
-                    # Intraday Target hit
-                    exit_p = cost_model.calculate_execution_price(target_price, "SELL")
+                elif sl_hit:
+                    # Intraday Stop Loss hit with gap-through handling
+                    fill_basis = current_candle.open if current_candle.open <= sl_price else sl_price
+                    exit_p = cost_model.calculate_execution_price(fill_basis, "SELL")
+                    charges = cost_model.calculate_charges(position_qty, exit_p)
+                    cash += (position_qty * exit_p) - charges
+                    net_pnl = ((exit_p - entry_price) * position_qty) - entry_charges - charges
+
+                    executed_trades.append(
+                        BacktestTradeSchema(
+                            symbol=request.symbol,
+                            side="BUY",
+                            entry_time=entry_time,
+                            entry_price=entry_price,
+                            exit_time=current_candle.timestamp,
+                            exit_price=exit_p,
+                            quantity=position_qty,
+                            pnl=round(net_pnl, 2),
+                            charges=round(entry_charges + charges, 2),
+                            exit_reason="STOP_LOSS"
+                        )
+                    )
+                    position_qty = 0
+                    entry_price = 0.0
+
+                elif target_hit:
+                    # Intraday Target hit with gap-through handling
+                    fill_basis = current_candle.open if current_candle.open >= target_price else target_price
+                    exit_p = cost_model.calculate_execution_price(fill_basis, "SELL")
                     charges = cost_model.calculate_charges(position_qty, exit_p)
                     cash += (position_qty * exit_p) - charges
                     net_pnl = ((exit_p - entry_price) * position_qty) - entry_charges - charges
@@ -161,7 +191,7 @@ class BacktestEngine:
             current_equity = cash + (position_qty * current_candle.close)
             equity_series.append({
                 "timestamp": current_candle.timestamp,
-                "equity": current_equity
+                "equity": round(current_equity, 2)
             })
 
         # 5. Liquidate any remaining open position at end of backtest period
@@ -186,9 +216,18 @@ class BacktestEngine:
                     exit_reason="END_OF_SESSION"
                 )
             )
+            position_qty = 0
+            # Reconcile final equity point with liquidation net cash
+            if equity_series:
+                equity_series[-1]["equity"] = round(cash, 2)
 
         # 6. Compute metrics
-        metrics = MetricsCalculator.compute(request.initial_capital, executed_trades, equity_series)
+        metrics = MetricsCalculator.compute(
+            request.initial_capital,
+            executed_trades,
+            equity_series,
+            timeframe=request.timeframe
+        )
 
         job_id = str(uuid.uuid4())
         return BacktestResultResponse(

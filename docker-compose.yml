@@ -9,9 +9,9 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - ENVIRONMENT=production
-      - DATABASE_URL=sqlite:///./algosphere.db
-      - SECRET_KEY=algosphere_super_secret_jwt_key_change_in_production_32char
+      - ENVIRONMENT=${ENVIRONMENT:-production}
+      - DATABASE_URL=${DATABASE_URL:-sqlite:////app/data/algosphere.db}
+      - SECRET_KEY=${SECRET_KEY:-algosphere_dev_secret_key_please_override_in_production}
       - LOCAL_PARQUET_DIR=/app/data-pipelines/sample_data
       - CORS_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000","capacitor://localhost","ionic://localhost"]
     volumes:
@@ -27,8 +27,8 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - NEXT_PUBLIC_API_URL=http://localhost:8000/api/v1
-      - NEXT_PUBLIC_WS_URL=ws://localhost:8000/ws/market
+      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8000/api/v1}
+      - NEXT_PUBLIC_WS_URL=${NEXT_PUBLIC_WS_URL:-ws://localhost:8000/ws/market}
     depends_on:
       - backend
     restart: unless-stopped

@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 from sqlalchemy import (
-    Column, String, Integer, Float, Boolean, DateTime, ForeignKey, Text, JSON, Enum
+    Column, String, Integer, Float, Boolean, DateTime, ForeignKey, Text, JSON, Enum, UniqueConstraint
 )
 from sqlalchemy.orm import relationship
 from backend.app.database import Base
@@ -176,6 +176,9 @@ class BacktestTrade(Base):
 
 class Order(Base):
     __tablename__ = "orders"
+    __table_args__ = (
+        UniqueConstraint("user_id", "idempotency_key", name="uq_user_order_idempotency"),
+    )
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -189,7 +192,7 @@ class Order(Base):
     filled_quantity = Column(Integer, default=0)
     average_price = Column(Float, default=0.0)
     charges = Column(Float, default=0.0)
-    idempotency_key = Column(String(64), unique=True, nullable=True)
+    idempotency_key = Column(String(64), nullable=True, index=True)
     created_at = Column(DateTime, default=utc_now)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 

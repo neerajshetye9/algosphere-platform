@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X, ShieldAlert, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { api } from '@/lib/api';
 
@@ -11,6 +11,7 @@ interface OrderModalProps {
   lastPrice: number;
   availableCash: number;
   onOrderSuccess: () => void;
+  initialSide?: 'BUY' | 'SELL';
 }
 
 export default function OrderModal({
@@ -20,14 +21,23 @@ export default function OrderModal({
   lastPrice,
   availableCash,
   onOrderSuccess,
+  initialSide = 'BUY',
 }: OrderModalProps) {
-  const [side, setSide] = useState<'BUY' | 'SELL'>('BUY');
+  const [side, setSide] = useState<'BUY' | 'SELL'>(initialSide);
   const [orderType, setOrderType] = useState<'MARKET' | 'LIMIT' | 'STOP_LOSS'>('MARKET');
   const [quantity, setQuantity] = useState<number>(10);
   const [limitPrice, setLimitPrice] = useState<number>(lastPrice);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setSide(initialSide);
+      setLimitPrice(lastPrice);
+      setError(null);
+    }
+  }, [isOpen, initialSide, lastPrice]);
 
   if (!isOpen) return null;
 
