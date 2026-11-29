@@ -28,6 +28,7 @@ opentelemetry-api==1.45.2
 packaging==26.4
 passlib==1.9.5
 pluggy==1.7.0
+polars==2.2.0
 pyarrow==26.0.1
 pyasn1==0.6.5
 pycparser==3.12

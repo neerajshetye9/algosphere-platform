@@ -1,0 +1,141 @@
+from typing import List, Optional, Dict, Any
+from pydantic import BaseModel, Field
+
+class DatasetSummary(BaseModel):
+    underlying: str
+    months_here: int
+    months_in_full_set: Optional[int] = None
+    rows_here: Optional[int] = None
+    first_date: Optional[str] = None
+    last_date: Optional[str] = None
+    full_set_first: Optional[str] = None
+    full_set_last: Optional[str] = None
+    complete: bool = False
+    has_spot: bool = False
+    has_futures: bool = False
+    has_options: bool = False
+    futures_files_count: int = 0
+    expiries_count: Optional[int] = None
+
+class DatasetAvailabilityResponse(BaseModel):
+    configured: bool
+    status: str
+    dataset_root_configured: bool
+    underlyings: List[DatasetSummary] = []
+    message: Optional[str] = None
+
+class SpotCandleItem(BaseModel):
+    timestamp: str
+    date: str
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int = 0
+
+class FuturesBarItem(BaseModel):
+    timestamp: str
+    symbol: str
+    expiry: str
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int
+    oi: int
+    fut_basis: Optional[float] = None
+
+class Greeks(BaseModel):
+    iv: Optional[float] = None
+    delta: Optional[float] = None
+    gamma: Optional[float] = None
+    vega: Optional[float] = None
+    theta: Optional[float] = None
+    tte: Optional[float] = None
+    dte: Optional[int] = None
+
+class OptionContractBar(BaseModel):
+    timestamp: str
+    date: str
+    symbol: str
+    expiry: str
+    strike: float
+    right: str  # CE or PE
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int
+    oi: int
+    spot: float
+    forward: float
+    greeks: Greeks
+    moneyness: Optional[float] = None
+    basis: Optional[float] = None
+    fut_basis: Optional[float] = None
+    fut_price: Optional[float] = None
+
+class OptionChainItem(BaseModel):
+    strike: float
+    right: str
+    symbol: str
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: int
+    oi: int
+    spot: float
+    forward: float
+    iv: Optional[float] = None
+    delta: Optional[float] = None
+    gamma: Optional[float] = None
+    vega: Optional[float] = None
+    theta: Optional[float] = None
+    dte: Optional[int] = None
+    moneyness: Optional[float] = None
+
+class OptionChainResponse(BaseModel):
+    underlying: str
+    date: str
+    expiry: str
+    at_time: str
+    atm_strike: Optional[int] = None
+    spot: Optional[float] = None
+    forward: Optional[float] = None
+    total_strikes: int
+    chain: List[OptionChainItem]
+
+class StraddleBar(BaseModel):
+    timestamp: str
+    straddle: float
+    ce_close: float
+    pe_close: float
+    net_delta: Optional[float] = None
+    avg_iv: Optional[float] = None
+    net_theta: Optional[float] = None
+    net_vega: Optional[float] = None
+    forward: Optional[float] = None
+    spot: Optional[float] = None
+
+class ExpiryDepthItem(BaseModel):
+    expiry: str
+    dte: int
+    strikes: int
+    rows: int
+    traded_bars: int
+    strike_min: float
+    strike_max: float
+    forward: Optional[float] = None
+
+class ValidationCheckResult(BaseModel):
+    name: str
+    passed: bool
+    message: str
+    details: Optional[Dict[str, Any]] = None
+
+class DatasetValidationReport(BaseModel):
+    underlying: str
+    checks: List[ValidationCheckResult]
+    all_passed: bool
+    summary: str

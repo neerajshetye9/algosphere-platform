@@ -1,0 +1,142 @@
+import os
+from typing import List, Optional
+from datetime import datetime, date
+import polars as pl
+from backend.app.schemas.schemas import Candle
+from backend.app.market_data.historical_dataset.schemas import SpotCandleItem
+
+class HistoricalSpotReader:
+    def __init__(self, root: str, underlying: str = "NIFTY"):
+        self.root = root
+        self.underlying = underlying.upper()
+        self.spot_path = os.path.join(root, "spot", f"underlying={self.underlying}", "spot_1min.parquet")
+
+    @property
+    def is_available(self) -> bool:
+        return os.path.exists(self.spot_path)
+
+    def load_df(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        single_date: Optional[date] = None
+    ) -> pl.DataFrame:
+        if not self.is_available:
+            return pl.DataFrame()
+
+        lf = pl.scan_parquet(self.spot_path)
+
+        if single_date is not None:
+            lf = lf.filter(pl.col("ts").dt.date() == single_date)
+        else:
+            if start_date:
+                # Parse start date
+                s_d = datetime.strptime(start_date[:10], "%Y-%m-%d").date()
+                lf = lf.filter(pl.col("ts").dt.date() >= s_d)
+            if end_date:
+                e_d = datetime.strptime(end_date[:10], "%Y-%m-%d").date()
+                lf = lf.filter(pl.col("ts").dt.date() <= e_d)
+
+        df = lf.sort("ts").collect()
+        if df.is_empty():
+            return df
+
+        # Deduplicate on timestamp if necessary
+        df = df.unique(subset=["ts"], keep="last").sort("ts")
+        return df
+
+    def get_candles(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        timeframe: str = "1m",
+        limit: Optional[int] = None
+    ) -> List[Candle]:
+        """
+        Returns candles conforming to AlgoSphere's Candle schema.
+        Supports NSE session-anchored resampling for timeframes > 1m.
+        """
+        df = self.load_df(start_date=start_date, end_date=end_date)
+        if df.is_empty():
+            return []
+
+        tf = timeframe.lower()
+        if tf == "1m":
+            # Direct 1-to-1 conversion
+            # spot column has spot index level
+            res_df = df.select([
+                pl.col("ts"),
+                pl.col("spot").cast(pl.Float64).alias("open"),
+                pl.col("spot").cast(pl.Float64).alias("high"),
+                pl.col("spot").cast(pl.Float64).alias("low"),
+                pl.col("spot").cast(pl.Float64).alias("close"),
+                pl.lit(0).alias("volume"),
+                pl.lit(0).alias("open_interest")
+            ])
+        else:
+            # Resampling anchored to 09:15:00 IST open
+            interval_map = {
+                "5m": "5m",
+                "15m": "15m",
+                "30m": "30m",
+                "1h": "1h",
+                "60m": "1h",
+                "1d": "1d",
+                "d": "1d"
+            }
+            resample_rule = interval_map.get(tf, "5m")
+
+            if resample_rule == "1d":
+                res_df = (
+                    df.group_by_dynamic(
+                        "ts",
+                        every="1d"
+                    )
+                    .agg([
+                        pl.col("spot").first().cast(pl.Float64).alias("open"),
+                        pl.col("spot").max().cast(pl.Float64).alias("high"),
+                        pl.col("spot").min().cast(pl.Float64).alias("low"),
+                        pl.col("spot").last().cast(pl.Float64).alias("close"),
+                        pl.lit(0).alias("volume"),
+                        pl.lit(0).alias("open_interest")
+                    ])
+                    .sort("ts")
+                )
+            else:
+                # Group dynamic offset by 15m (since trading starts at 09:15)
+                res_df = (
+                    df.group_by_dynamic(
+                        "ts",
+                        every=resample_rule,
+                        offset="15m"
+                    )
+                    .agg([
+                        pl.col("spot").first().cast(pl.Float64).alias("open"),
+                        pl.col("spot").max().cast(pl.Float64).alias("high"),
+                        pl.col("spot").min().cast(pl.Float64).alias("low"),
+                        pl.col("spot").last().cast(pl.Float64).alias("close"),
+                        pl.lit(0).alias("volume"),
+                        pl.lit(0).alias("open_interest")
+                    ])
+                    .sort("ts")
+                )
+
+        if limit and limit > 0:
+            res_df = res_df.tail(limit)
+
+        candles: List[Candle] = []
+        for row in res_df.iter_rows(named=True):
+            ts_val = row["ts"]
+            ts_str = ts_val.isoformat() if hasattr(ts_val, "isoformat") else str(ts_val)
+            c = Candle(
+                timestamp=ts_str,
+                open=round(float(row["open"]), 2),
+                high=round(float(row["high"]), 2),
+                low=round(float(row["low"]), 2),
+                close=round(float(row["close"]), 2),
+                volume=float(row["volume"]),
+                open_interest=float(row["open_interest"]) if row.get("open_interest") is not None else None
+            )
+            candles.append(c)
+
+        return candles

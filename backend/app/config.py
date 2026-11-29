@@ -1,5 +1,5 @@
 import os
-from typing import List
+from typing import List, Optional
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -27,6 +27,8 @@ class Settings(BaseSettings):
     LOCAL_PARQUET_DIR: str = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "../../../data-pipelines/sample_data")
     )
+    # Historical Multi-Asset Dataset Root (e.g. NIFTY / BANKNIFTY / SENSEX partitioned options/futures/spot)
+    HISTORICAL_DATA_ROOT: Optional[str] = None
     DYNAMODB_PORTFOLIO_TABLE: str = "algosphere-portfolios"
     USE_DYNAMODB_FOR_PORTFOLIO: bool = False
     SQS_MARKET_DATA_QUEUE_URL: str = ""

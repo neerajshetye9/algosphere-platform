@@ -1,0 +1,205 @@
+import os
+from typing import List, Optional, Dict, Any
+from datetime import datetime, date
+from backend.app.market_data.historical_dataset.config import get_dataset_root, is_dataset_configured
+from backend.app.market_data.historical_dataset.discovery import DatasetDiscovery
+from backend.app.market_data.historical_dataset.validation import DatasetValidator
+from backend.app.market_data.historical_dataset.spot_reader import HistoricalSpotReader
+from backend.app.market_data.historical_dataset.futures_reader import HistoricalFuturesReader
+from backend.app.market_data.historical_dataset.options_reader import HistoricalOptionsReader
+from backend.app.market_data.historical_dataset.schemas import (
+    DatasetAvailabilityResponse,
+    DatasetSummary,
+    DatasetValidationReport,
+    SpotCandleItem,
+    FuturesBarItem,
+    OptionContractBar,
+    OptionChainResponse,
+    StraddleBar,
+    ExpiryDepthItem
+)
+from backend.app.schemas.schemas import Candle
+
+class HistoricalDatasetService:
+    def __init__(self):
+        self._root_override: Optional[str] = None
+        self._cached_readers: Dict[tuple, Any] = {}
+
+    def get_root(self) -> Optional[str]:
+        return self._root_override or get_dataset_root()
+
+    def set_root_override(self, root: Optional[str]):
+        """Useful for testing against fixture directories."""
+        self._root_override = root
+        self._cached_readers.clear()
+
+    def is_configured(self) -> bool:
+        root = self.get_root()
+        return root is not None and os.path.isdir(root)
+
+    def get_discovery(self) -> Optional[DatasetDiscovery]:
+        root = self.get_root()
+        if not root:
+            return None
+        return DatasetDiscovery(root)
+
+    def get_availability(self) -> DatasetAvailabilityResponse:
+        root = self.get_root()
+        if not root:
+            return DatasetAvailabilityResponse(
+                configured=False,
+                status="unconfigured",
+                dataset_root_configured=False,
+                underlyings=[],
+                message="HISTORICAL_DATA_ROOT environment variable is not configured or path does not exist."
+            )
+
+        discovery = DatasetDiscovery(root)
+        underlyings = discovery.discover_underlyings()
+        summaries: List[DatasetSummary] = []
+        for u in underlyings:
+            summaries.append(discovery.get_summary(u))
+
+        return DatasetAvailabilityResponse(
+            configured=True,
+            status="ready",
+            dataset_root_configured=True,
+            underlyings=summaries,
+            message=f"Found {len(summaries)} historical underlying dataset(s)."
+        )
+
+    def validate_dataset(self, underlying: str = "NIFTY", check_checksums: bool = False) -> DatasetValidationReport:
+        root = self.get_root()
+        if not root:
+            raise FileNotFoundError("Dataset root not configured.")
+        validator = DatasetValidator(root)
+        return validator.validate_underlying(underlying, check_checksums=check_checksums)
+
+    def get_spot_reader(self, underlying: str = "NIFTY") -> HistoricalSpotReader:
+        root = self.get_root()
+        if not root:
+            raise FileNotFoundError("Dataset root not configured.")
+        key = ("spot", underlying.upper())
+        if key not in self._cached_readers:
+            self._cached_readers[key] = HistoricalSpotReader(root, underlying=underlying)
+        return self._cached_readers[key]
+
+    def get_futures_reader(self, underlying: str = "NIFTY") -> HistoricalFuturesReader:
+        root = self.get_root()
+        if not root:
+            raise FileNotFoundError("Dataset root not configured.")
+        key = ("futures", underlying.upper())
+        if key not in self._cached_readers:
+            self._cached_readers[key] = HistoricalFuturesReader(root, underlying=underlying)
+        return self._cached_readers[key]
+
+    def get_options_reader(self, underlying: str = "NIFTY") -> HistoricalOptionsReader:
+        root = self.get_root()
+        if not root:
+            raise FileNotFoundError("Dataset root not configured.")
+        key = ("options", underlying.upper())
+        if key not in self._cached_readers:
+            self._cached_readers[key] = HistoricalOptionsReader(root, underlying=underlying)
+        return self._cached_readers[key]
+
+    def get_spot_candles(
+        self,
+        underlying: str = "NIFTY",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        timeframe: str = "1m",
+        limit: int = 500
+    ) -> List[Candle]:
+        reader = self.get_spot_reader(underlying)
+        return reader.get_candles(
+            start_date=start_date,
+            end_date=end_date,
+            timeframe=timeframe,
+            limit=min(limit, 5000)
+        )
+
+    def get_futures_bars(
+        self,
+        underlying: str = "NIFTY",
+        expiry: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        limit: int = 500
+    ) -> List[FuturesBarItem]:
+        reader = self.get_futures_reader(underlying)
+        exp_date = datetime.strptime(expiry[:10], "%Y-%m-%d").date() if expiry else None
+        return reader.load_futures(
+            expiry=exp_date,
+            start_date=start_date,
+            end_date=end_date,
+            limit=min(limit, 5000)
+        )
+
+    def get_option_expiries(self, underlying: str = "NIFTY", monthly_only: bool = False) -> List[str]:
+        reader = self.get_options_reader(underlying)
+        expiries = reader.get_monthly_expiries() if monthly_only else reader.get_expiries()
+        return [e.isoformat() for e in expiries]
+
+    def get_option_strikes(self, underlying: str = "NIFTY", query_date: str = "", expiry: Optional[str] = None) -> List[float]:
+        reader = self.get_options_reader(underlying)
+        d = datetime.strptime(query_date[:10], "%Y-%m-%d").date()
+        exp_date = datetime.strptime(expiry[:10], "%Y-%m-%d").date() if expiry else None
+        return reader.get_strikes(d, expiry=exp_date)
+
+    def get_option_chain(
+        self,
+        underlying: str = "NIFTY",
+        query_date: str = "",
+        expiry: str = "",
+        at_time: str = "15:10"
+    ) -> OptionChainResponse:
+        reader = self.get_options_reader(underlying)
+        d = datetime.strptime(query_date[:10], "%Y-%m-%d").date()
+        exp = datetime.strptime(expiry[:10], "%Y-%m-%d").date()
+        return reader.get_option_chain(d, expiry=exp, at_time=at_time)
+
+    def get_option_contract(
+        self,
+        underlying: str = "NIFTY",
+        query_date: str = "",
+        expiry: str = "",
+        strike: float = 0.0,
+        right: str = "CE",
+        limit: int = 500
+    ) -> List[OptionContractBar]:
+        reader = self.get_options_reader(underlying)
+        d = datetime.strptime(query_date[:10], "%Y-%m-%d").date()
+        exp = datetime.strptime(expiry[:10], "%Y-%m-%d").date()
+        return reader.get_contract_bars(d, expiry=exp, strike=strike, right=right, limit=min(limit, 5000))
+
+    def get_option_straddle(
+        self,
+        underlying: str = "NIFTY",
+        query_date: str = "",
+        expiry: str = "",
+        strike: Optional[float] = None,
+        limit: int = 500
+    ) -> List[StraddleBar]:
+        reader = self.get_options_reader(underlying)
+        d = datetime.strptime(query_date[:10], "%Y-%m-%d").date()
+        exp = datetime.strptime(expiry[:10], "%Y-%m-%d").date()
+
+        target_strike = strike
+        if target_strike is None:
+            # Pick ATM strike
+            target_strike = reader.get_atm_strike(d, exp, both_legs=True)
+            if target_strike is None:
+                return []
+
+        return reader.get_straddle(d, expiry=exp, strike=target_strike, limit=min(limit, 5000))
+
+    def get_expiry_depth(
+        self,
+        underlying: str = "NIFTY",
+        query_date: str = ""
+    ) -> List[ExpiryDepthItem]:
+        reader = self.get_options_reader(underlying)
+        d = datetime.strptime(query_date[:10], "%Y-%m-%d").date()
+        return reader.get_expiry_depth(d)
+
+historical_dataset_service = HistoricalDatasetService()
