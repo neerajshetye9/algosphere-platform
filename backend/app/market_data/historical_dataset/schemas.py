@@ -24,6 +24,11 @@ class DatasetAvailabilityResponse(BaseModel):
     underlyings: List[DatasetSummary] = []
     message: Optional[str] = None
 
+class SpotPointItem(BaseModel):
+    timestamp: str
+    spot: float
+    is_point: bool = True
+
 class SpotCandleItem(BaseModel):
     timestamp: str
     date: str
@@ -32,6 +37,8 @@ class SpotCandleItem(BaseModel):
     low: float
     close: float
     volume: int = 0
+    is_derived: bool = True
+    is_genuine_ohlc: bool = False
 
 class FuturesBarItem(BaseModel):
     timestamp: str
@@ -134,8 +141,19 @@ class ValidationCheckResult(BaseModel):
     message: str
     details: Optional[Dict[str, Any]] = None
 
+class ValidationSkippedCheck(BaseModel):
+    name: str
+    reason: str
+
 class DatasetValidationReport(BaseModel):
     underlying: str
-    checks: List[ValidationCheckResult]
+    overall_status: str = "valid"  # "valid", "partial", "invalid"
     all_passed: bool
+    checks: List[ValidationCheckResult]
+    checks_skipped: List[ValidationSkippedCheck] = []
+    missing_files: List[str] = []
+    corrupt_files: List[str] = []
+    warnings: List[str] = []
+    total_rows: Optional[int] = None
+    iv_solved_pct: Optional[float] = None
     summary: str

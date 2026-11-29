@@ -62,6 +62,7 @@ class Candle(BaseModel):
     close: float
     volume: float
     open_interest: Optional[float] = None
+    is_derived: Optional[bool] = False
 
 
 class MarketQuote(BaseModel):

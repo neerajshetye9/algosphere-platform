@@ -5,6 +5,8 @@ from datetime import datetime, date
 import polars as pl
 from backend.app.market_data.historical_dataset.schemas import FuturesBarItem
 
+FUTURES_COLUMNS = ["ts", "symbol", "expiry", "open", "high", "low", "close", "volume", "oi"]
+
 class HistoricalFuturesReader:
     def __init__(self, root: str, underlying: str = "NIFTY"):
         self.root = root
@@ -36,12 +38,13 @@ class HistoricalFuturesReader:
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         single_date: Optional[date] = None,
-        limit: Optional[int] = None
+        limit: Optional[int] = 500,
+        offset: int = 0
     ) -> List[FuturesBarItem]:
         if not self.is_available:
             return []
 
-        lf = pl.scan_parquet(self.fut_glob)
+        lf = pl.scan_parquet(self.fut_glob).select(FUTURES_COLUMNS)
 
         if expiry is not None:
             lf = lf.filter(pl.col("expiry") == expiry)
@@ -56,12 +59,15 @@ class HistoricalFuturesReader:
                 e_d = datetime.strptime(end_date[:10], "%Y-%m-%d").date()
                 lf = lf.filter(pl.col("ts").dt.date() <= e_d)
 
-        df = lf.sort(["ts", "expiry"]).collect()
+        lf = lf.sort(["ts", "expiry"])
+        if offset > 0 and limit:
+            lf = lf.slice(offset, limit)
+        elif limit and limit > 0:
+            lf = lf.head(limit)
+
+        df = lf.collect()
         if df.is_empty():
             return []
-
-        if limit and limit > 0:
-            df = df.tail(limit)
 
         items: List[FuturesBarItem] = []
         for row in df.iter_rows(named=True):

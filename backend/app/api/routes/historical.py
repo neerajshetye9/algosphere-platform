@@ -8,6 +8,7 @@ from backend.app.market_data.historical_dataset.schemas import (
     DatasetAvailabilityResponse,
     DatasetSummary,
     DatasetValidationReport,
+    SpotPointItem,
     FuturesBarItem,
     OptionContractBar,
     OptionChainResponse,
@@ -48,8 +49,42 @@ def validate_dataset(
         return historical_dataset_service.validate_dataset(underlying=underlying, check_checksums=check_checksums)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Validation failed: {str(e)}")
+
+@router.get("/spot/points", response_model=List[SpotPointItem])
+def get_spot_points(
+    underlying: str = Query("NIFTY", description="Underlying name (e.g. NIFTY)"),
+    start_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
+    limit: int = Query(500, ge=1, le=5000, description="Max points to return"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Exposes authentic index-level spot price observations as a timestamp/point series.
+    (Case B: Preserves the authentic index level without synthetic flat OHLC projection).
+    """
+    _ensure_dataset_configured()
+    try:
+        points = historical_dataset_service.get_spot_points(
+            underlying=underlying,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+            offset=offset
+        )
+        if not points:
+            raise HTTPException(status_code=404, detail=f"No spot points found for {underlying} in the specified date range.")
+        return points
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/spot", response_model=List[Candle])
 def get_spot_candles(
@@ -58,9 +93,15 @@ def get_spot_candles(
     start_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
     limit: int = Query(500, ge=1, le=5000, description="Max candles to return"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
     current_user: User = Depends(get_current_user)
 ):
-    """Retrieves chronological spot candles with session-anchored resampling."""
+    """
+    Retrieves chronological spot candles with session-anchored resampling.
+    Note: The historical spot dataset provides index-level observations rather than tick-level trade OHLC.
+    1-minute bars represent flat synthetic OHLC (open=high=low=close=spot, is_derived=True) for charting
+    compatibility. Higher timeframes are resampled across the time window.
+    """
     _ensure_dataset_configured()
     try:
         candles = historical_dataset_service.get_spot_candles(
@@ -68,11 +109,14 @@ def get_spot_candles(
             start_date=start_date,
             end_date=end_date,
             timeframe=timeframe,
-            limit=limit
+            limit=limit,
+            offset=offset
         )
         if not candles:
             raise HTTPException(status_code=404, detail=f"No spot data found for {underlying} in the specified date range.")
         return candles
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -85,6 +129,7 @@ def get_futures(
     start_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
     limit: int = Query(500, ge=1, le=5000, description="Max bars to return"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
     current_user: User = Depends(get_current_user)
 ):
     """Retrieves futures contract minute bars with open interest and expiry metadata."""
@@ -95,11 +140,14 @@ def get_futures(
             expiry=expiry,
             start_date=start_date,
             end_date=end_date,
-            limit=limit
+            limit=limit,
+            offset=offset
         )
         if not bars:
             raise HTTPException(status_code=404, detail=f"No futures bars found for {underlying}.")
         return bars
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -175,6 +223,7 @@ def get_option_contract(
     strike: float = Query(..., description="Strike price"),
     right: str = Query("CE", description="Right: CE or PE"),
     limit: int = Query(500, ge=1, le=5000, description="Max bars to return"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
     current_user: User = Depends(get_current_user)
 ):
     """Retrieves 1-minute historical bars for a specific contract with IV and Greeks."""
@@ -186,7 +235,8 @@ def get_option_contract(
             expiry=expiry,
             strike=strike,
             right=right,
-            limit=limit
+            limit=limit,
+            offset=offset
         )
         if not bars:
             raise HTTPException(status_code=404, detail=f"No contract bars found for {underlying} {strike} {right} on {date}.")
@@ -203,6 +253,7 @@ def get_option_straddle(
     expiry: str = Query(..., description="Contract expiry (YYYY-MM-DD)"),
     strike: Optional[float] = Query(None, description="Strike price (defaults to ATM if omitted)"),
     limit: int = Query(500, ge=1, le=5000, description="Max bars to return"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
     current_user: User = Depends(get_current_user)
 ):
     """Retrieves synthetic straddle (CE + PE joined strictly on timestamp) with net Greeks."""
@@ -213,7 +264,8 @@ def get_option_straddle(
             query_date=date,
             expiry=expiry,
             strike=strike,
-            limit=limit
+            limit=limit,
+            offset=offset
         )
         if not straddle:
             raise HTTPException(status_code=404, detail=f"No straddle could be formed for {underlying} on {date}.")

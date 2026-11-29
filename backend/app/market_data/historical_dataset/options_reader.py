@@ -106,7 +106,8 @@ class HistoricalOptionsReader:
         expiry: date,
         strike: float,
         right: str,
-        limit: Optional[int] = None
+        limit: Optional[int] = 500,
+        offset: int = 0
     ) -> List[OptionContractBar]:
         g = self._month_glob(d)
         if not glob.glob(g):
@@ -121,12 +122,15 @@ class HistoricalOptionsReader:
                 & (pl.col("right") == right.upper())
             )
         )
-        df = _with_derived(q).collect().sort("ts")
+        q = _with_derived(q).sort("ts")
+        if offset > 0 and limit:
+            q = q.slice(offset, limit)
+        elif limit and limit > 0:
+            q = q.head(limit)
+
+        df = q.collect()
         if df.is_empty():
             return []
-
-        if limit and limit > 0:
-            df = df.tail(limit)
 
         bars: List[OptionContractBar] = []
         for row in df.iter_rows(named=True):
@@ -326,7 +330,8 @@ class HistoricalOptionsReader:
         d: date,
         expiry: date,
         strike: float,
-        limit: Optional[int] = None
+        limit: Optional[int] = 500,
+        offset: int = 0
     ) -> List[StraddleBar]:
         """
         Constructs CE + PE straddle joined strictly on timestamp (ts).
@@ -369,8 +374,10 @@ class HistoricalOptionsReader:
             (pl.col("ce_vega") + pl.col("pe_vega")).alias("net_vega"),
         ]).sort("ts")
 
-        if limit and limit > 0:
-            res = res.tail(limit)
+        if offset > 0 and limit:
+            res = res.slice(offset, limit)
+        elif limit and limit > 0:
+            res = res.head(limit)
 
         bars: List[StraddleBar] = []
         for row in res.iter_rows(named=True):

@@ -1,9 +1,9 @@
 import os
-from typing import List, Optional
-from datetime import datetime, date
+from typing import List, Optional, Tuple
+from datetime import datetime, date, timedelta
 import polars as pl
 from backend.app.schemas.schemas import Candle
-from backend.app.market_data.historical_dataset.schemas import SpotCandleItem
+from backend.app.market_data.historical_dataset.schemas import SpotPointItem, SpotCandleItem
 
 class HistoricalSpotReader:
     def __init__(self, root: str, underlying: str = "NIFTY"):
@@ -19,51 +19,91 @@ class HistoricalSpotReader:
         self,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
-        single_date: Optional[date] = None
+        single_date: Optional[date] = None,
+        limit: Optional[int] = None,
+        offset: int = 0
     ) -> pl.DataFrame:
         if not self.is_available:
             return pl.DataFrame()
 
-        lf = pl.scan_parquet(self.spot_path)
+        lf = pl.scan_parquet(self.spot_path).select(["ts", "spot"])
 
         if single_date is not None:
             lf = lf.filter(pl.col("ts").dt.date() == single_date)
         else:
             if start_date:
-                # Parse start date
                 s_d = datetime.strptime(start_date[:10], "%Y-%m-%d").date()
                 lf = lf.filter(pl.col("ts").dt.date() >= s_d)
             if end_date:
                 e_d = datetime.strptime(end_date[:10], "%Y-%m-%d").date()
                 lf = lf.filter(pl.col("ts").dt.date() <= e_d)
 
-        df = lf.sort("ts").collect()
+        # If no date filter is applied, bound memory by applying limit/tail directly on LazyFrame
+        if not start_date and not end_date and single_date is None and limit and limit > 0:
+            lf = lf.sort("ts").slice(offset, limit)
+        else:
+            lf = lf.sort("ts")
+
+        df = lf.collect()
         if df.is_empty():
             return df
 
-        # Deduplicate on timestamp if necessary
+        # Deduplicate on timestamp
         df = df.unique(subset=["ts"], keep="last").sort("ts")
+        if offset > 0 and (start_date or end_date or single_date):
+            df = df.slice(offset, limit)
+        elif limit and limit > 0 and (start_date or end_date or single_date):
+            df = df.head(limit)
         return df
+
+    def get_points(
+        self,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        limit: Optional[int] = 500,
+        offset: int = 0
+    ) -> List[SpotPointItem]:
+        """
+        Case B: Exposes true index-level observations as a pure timestamp/price series,
+        without synthetic OHLC projection.
+        """
+        df = self.load_df(start_date=start_date, end_date=end_date, limit=limit, offset=offset)
+        if df.is_empty():
+            return []
+
+        points: List[SpotPointItem] = []
+        for row in df.iter_rows(named=True):
+            ts_val = row["ts"]
+            ts_str = ts_val.isoformat() if hasattr(ts_val, "isoformat") else str(ts_val)
+            points.append(
+                SpotPointItem(
+                    timestamp=ts_str,
+                    spot=round(float(row["spot"]), 2),
+                    is_point=True
+                )
+            )
+        return points
 
     def get_candles(
         self,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         timeframe: str = "1m",
-        limit: Optional[int] = None
+        limit: Optional[int] = None,
+        offset: int = 0
     ) -> List[Candle]:
         """
         Returns candles conforming to AlgoSphere's Candle schema.
-        Supports NSE session-anchored resampling for timeframes > 1m.
+        Note: The underlying historical dataset provides index-level spot points rather than
+        exchange trade ticks. 1-minute bars represent flat synthetic OHLC (open=high=low=close=spot)
+        and are explicitly tagged with is_derived=True. Higher timeframes are resampled across the window.
         """
-        df = self.load_df(start_date=start_date, end_date=end_date)
+        df = self.load_df(start_date=start_date, end_date=end_date, limit=None)
         if df.is_empty():
             return []
 
         tf = timeframe.lower()
         if tf == "1m":
-            # Direct 1-to-1 conversion
-            # spot column has spot index level
             res_df = df.select([
                 pl.col("ts"),
                 pl.col("spot").cast(pl.Float64).alias("open"),
@@ -74,7 +114,6 @@ class HistoricalSpotReader:
                 pl.lit(0).alias("open_interest")
             ])
         else:
-            # Resampling anchored to 09:15:00 IST open
             interval_map = {
                 "5m": "5m",
                 "15m": "15m",
@@ -88,10 +127,7 @@ class HistoricalSpotReader:
 
             if resample_rule == "1d":
                 res_df = (
-                    df.group_by_dynamic(
-                        "ts",
-                        every="1d"
-                    )
+                    df.group_by_dynamic("ts", every="1d")
                     .agg([
                         pl.col("spot").first().cast(pl.Float64).alias("open"),
                         pl.col("spot").max().cast(pl.Float64).alias("high"),
@@ -103,13 +139,8 @@ class HistoricalSpotReader:
                     .sort("ts")
                 )
             else:
-                # Group dynamic offset by 15m (since trading starts at 09:15)
                 res_df = (
-                    df.group_by_dynamic(
-                        "ts",
-                        every=resample_rule,
-                        offset="15m"
-                    )
+                    df.group_by_dynamic("ts", every=resample_rule, offset="15m")
                     .agg([
                         pl.col("spot").first().cast(pl.Float64).alias("open"),
                         pl.col("spot").max().cast(pl.Float64).alias("high"),
@@ -121,8 +152,10 @@ class HistoricalSpotReader:
                     .sort("ts")
                 )
 
-        if limit and limit > 0:
-            res_df = res_df.tail(limit)
+        if offset > 0:
+            res_df = res_df.slice(offset, limit)
+        elif limit and limit > 0:
+            res_df = res_df.head(limit)
 
         candles: List[Candle] = []
         for row in res_df.iter_rows(named=True):
@@ -135,7 +168,8 @@ class HistoricalSpotReader:
                 low=round(float(row["low"]), 2),
                 close=round(float(row["close"]), 2),
                 volume=float(row["volume"]),
-                open_interest=float(row["open_interest"]) if row.get("open_interest") is not None else None
+                open_interest=float(row["open_interest"]) if row.get("open_interest") is not None else None,
+                is_derived=True  # Explicitly identified as derived/synthetic flat OHLC
             )
             candles.append(c)
 

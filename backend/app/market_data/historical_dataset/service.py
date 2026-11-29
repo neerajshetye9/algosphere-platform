@@ -11,7 +11,7 @@ from backend.app.market_data.historical_dataset.schemas import (
     DatasetAvailabilityResponse,
     DatasetSummary,
     DatasetValidationReport,
-    SpotCandleItem,
+    SpotPointItem,
     FuturesBarItem,
     OptionContractBar,
     OptionChainResponse,
@@ -19,6 +19,25 @@ from backend.app.market_data.historical_dataset.schemas import (
     ExpiryDepthItem
 )
 from backend.app.schemas.schemas import Candle
+
+MAX_DATE_WINDOW_DAYS = 180
+
+def validate_date_range(start_date: Optional[str], end_date: Optional[str], max_days: int = MAX_DATE_WINDOW_DAYS):
+    if not start_date or not end_date:
+        return
+    try:
+        s = datetime.strptime(start_date[:10], "%Y-%m-%d").date()
+        e = datetime.strptime(end_date[:10], "%Y-%m-%d").date()
+    except ValueError as err:
+        raise ValueError(f"Invalid date format: {err}. Expected YYYY-MM-DD.")
+    if s > e:
+        raise ValueError(f"start_date ({start_date}) cannot be after end_date ({end_date}).")
+    span = (e - s).days
+    if span > max_days:
+        raise ValueError(
+            f"Requested date range spans {span} days, which exceeds the maximum allowed window of {max_days} days. "
+            f"Please narrow the date range or paginate requests."
+        )
 
 class HistoricalDatasetService:
     def __init__(self):
@@ -102,20 +121,40 @@ class HistoricalDatasetService:
             self._cached_readers[key] = HistoricalOptionsReader(root, underlying=underlying)
         return self._cached_readers[key]
 
+    def get_spot_points(
+        self,
+        underlying: str = "NIFTY",
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        limit: int = 500,
+        offset: int = 0
+    ) -> List[SpotPointItem]:
+        validate_date_range(start_date, end_date)
+        reader = self.get_spot_reader(underlying)
+        return reader.get_points(
+            start_date=start_date,
+            end_date=end_date,
+            limit=min(limit, 5000),
+            offset=offset
+        )
+
     def get_spot_candles(
         self,
         underlying: str = "NIFTY",
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         timeframe: str = "1m",
-        limit: int = 500
+        limit: int = 500,
+        offset: int = 0
     ) -> List[Candle]:
+        validate_date_range(start_date, end_date)
         reader = self.get_spot_reader(underlying)
         return reader.get_candles(
             start_date=start_date,
             end_date=end_date,
             timeframe=timeframe,
-            limit=min(limit, 5000)
+            limit=min(limit, 5000),
+            offset=offset
         )
 
     def get_futures_bars(
@@ -124,15 +163,18 @@ class HistoricalDatasetService:
         expiry: Optional[str] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
-        limit: int = 500
+        limit: int = 500,
+        offset: int = 0
     ) -> List[FuturesBarItem]:
+        validate_date_range(start_date, end_date)
         reader = self.get_futures_reader(underlying)
         exp_date = datetime.strptime(expiry[:10], "%Y-%m-%d").date() if expiry else None
         return reader.load_futures(
             expiry=exp_date,
             start_date=start_date,
             end_date=end_date,
-            limit=min(limit, 5000)
+            limit=min(limit, 5000),
+            offset=offset
         )
 
     def get_option_expiries(self, underlying: str = "NIFTY", monthly_only: bool = False) -> List[str]:
@@ -165,12 +207,13 @@ class HistoricalDatasetService:
         expiry: str = "",
         strike: float = 0.0,
         right: str = "CE",
-        limit: int = 500
+        limit: int = 500,
+        offset: int = 0
     ) -> List[OptionContractBar]:
         reader = self.get_options_reader(underlying)
         d = datetime.strptime(query_date[:10], "%Y-%m-%d").date()
         exp = datetime.strptime(expiry[:10], "%Y-%m-%d").date()
-        return reader.get_contract_bars(d, expiry=exp, strike=strike, right=right, limit=min(limit, 5000))
+        return reader.get_contract_bars(d, expiry=exp, strike=strike, right=right, limit=min(limit, 5000), offset=offset)
 
     def get_option_straddle(
         self,
@@ -178,7 +221,8 @@ class HistoricalDatasetService:
         query_date: str = "",
         expiry: str = "",
         strike: Optional[float] = None,
-        limit: int = 500
+        limit: int = 500,
+        offset: int = 0
     ) -> List[StraddleBar]:
         reader = self.get_options_reader(underlying)
         d = datetime.strptime(query_date[:10], "%Y-%m-%d").date()
@@ -191,7 +235,7 @@ class HistoricalDatasetService:
             if target_strike is None:
                 return []
 
-        return reader.get_straddle(d, expiry=exp, strike=target_strike, limit=min(limit, 5000))
+        return reader.get_straddle(d, expiry=exp, strike=target_strike, limit=min(limit, 5000), offset=offset)
 
     def get_expiry_depth(
         self,
