@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     S3_DATASET_PREFIX: str = "historical/1m"
 
     # Internal Service Credentials
-    INTERNAL_INGESTION_SECRET: str = "algosphere_internal_ingestion_key_do_not_expose"
+    INTERNAL_INGESTION_SECRET: str = "algosphere_dev_internal_ingestion_key_32char"
 
     # Database
     DATABASE_URL: str = "sqlite:///./algosphere.db"
@@ -57,18 +57,43 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_production_secrets(self) -> "Settings":
         is_prod = self.ENVIRONMENT.lower() in ["production", "prod"]
-        insecure_defaults = [
+        insecure_jwt_defaults = [
             "algosphere_super_secret_jwt_key_change_in_production_32char",
             "algosphere_dev_secret_key_please_override_in_production",
             "algosphere_dev_default_key_only_for_local_testing_32ch",
             "default", "secret", "changeme", "admin"
         ]
+        insecure_ingestion_defaults = [
+            "algosphere_internal_ingestion_key_do_not_expose",
+            "algosphere_internal_ingest_secret_change_in_production",
+            "algosphere_dev_internal_ingestion_key_32char",
+            "default", "secret", "internal", "changeme"
+        ]
+
         if is_prod:
-            if not self.SECRET_KEY or self.SECRET_KEY.strip() in insecure_defaults or len(self.SECRET_KEY.strip()) < 32:
+            # 1. Validate JWT Secret Key
+            if (
+                not self.SECRET_KEY
+                or self.SECRET_KEY.strip() in insecure_jwt_defaults
+                or len(self.SECRET_KEY.strip()) < 32
+            ):
                 raise ValueError(
                     "Production configuration error: SECRET_KEY must be a cryptographically secure "
                     "string of at least 32 characters provided via environment variable. Default or weak secrets are rejected."
                 )
+
+            # 2. Validate Internal Ingestion Secret
+            if (
+                not self.INTERNAL_INGESTION_SECRET
+                or self.INTERNAL_INGESTION_SECRET.strip() in insecure_ingestion_defaults
+                or len(self.INTERNAL_INGESTION_SECRET.strip()) < 32
+            ):
+                raise ValueError(
+                    "Production configuration error: INTERNAL_INGESTION_SECRET must be a cryptographically "
+                    "secure string of at least 32 characters provided via environment variable or AWS Secrets Manager. "
+                    "Default or weak secrets are strictly rejected."
+                )
+
         return self
 
 
