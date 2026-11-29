@@ -2,8 +2,9 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, Query, HTTPException
 from sqlalchemy.orm import Session
 from backend.app.database import get_db
-from backend.app.models.entities import Instrument
+from backend.app.models.entities import Instrument, User
 from backend.app.schemas.schemas import InstrumentSchema, Candle, MarketQuote, ReplayControlRequest
+from backend.app.dependencies import get_current_user_optional
 from backend.app.market_data.parquet_reader import ParquetDataReader
 from backend.app.market_data.replay import replay_manager
 from backend.app.indicators.engine import IndicatorEngine
@@ -91,26 +92,30 @@ def get_candles(
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.post("/replay/control")
-async def control_replay(req: ReplayControlRequest):
+async def control_replay(
+    req: ReplayControlRequest,
+    current_user: Optional[User] = Depends(get_current_user_optional)
+):
+    session_id = req.session_id or (f"user_{current_user.id}" if current_user else "default")
     act = req.action.lower()
     if act == "start":
         sym = req.symbol or "NIFTY50"
         spd = req.speed or 2.0
         tf = req.timeframe or "1m"
-        await replay_manager.start(sym, req.start_date, spd, tf)
-        return {"status": "started", "symbol": sym, "speed": spd, "timeframe": tf}
+        await replay_manager.start(sym, req.start_date, spd, tf, session_id=session_id)
+        return {"status": "started", "session_id": session_id, "symbol": sym, "speed": spd, "timeframe": tf}
     elif act == "pause":
-        await replay_manager.pause()
-        return {"status": "paused"}
+        await replay_manager.pause(session_id=session_id)
+        return {"status": "paused", "session_id": session_id}
     elif act == "resume":
-        await replay_manager.resume()
-        return {"status": "resumed"}
+        await replay_manager.resume(session_id=session_id)
+        return {"status": "resumed", "session_id": session_id}
     elif act == "stop":
-        await replay_manager.stop()
-        return {"status": "stopped"}
+        await replay_manager.stop(session_id=session_id)
+        return {"status": "stopped", "session_id": session_id}
     elif act == "set_speed":
         spd = req.speed or 1.0
-        replay_manager.set_speed(spd)
-        return {"status": "speed_updated", "speed": spd}
+        replay_manager.set_speed(spd, session_id=session_id)
+        return {"status": "speed_updated", "session_id": session_id, "speed": spd}
     else:
         raise HTTPException(status_code=400, detail="Invalid replay action")

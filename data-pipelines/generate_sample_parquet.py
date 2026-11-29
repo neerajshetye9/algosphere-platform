@@ -91,8 +91,16 @@ def main():
     for symbol, cfg in SYMBOLS_CONFIG.items():
         candles = generate_session_candles(symbol, cfg["base_price"], cfg["daily_vol"], days=20)
         
-        # Convert to PyArrow Table
+        # Convert to PyArrow Table with explicit synthetic data labeling metadata
         table = pa.Table.from_pylist(candles)
+        existing_meta = table.schema.metadata or {}
+        synthetic_meta = {
+            **existing_meta,
+            b"is_synthetic": b"true",
+            b"generator": b"algosphere-sample-pipeline",
+            b"notice": b"Simulated research data only. Not real financial advice or real market tick data."
+        }
+        table = table.replace_schema_metadata(synthetic_meta)
         filepath = os.path.join(output_dir, f"{symbol}_1m.parquet")
         pq.write_table(table, filepath, compression="snappy")
         print(f"  ✓ Created {filepath} ({len(candles):,} 1m candles)")
