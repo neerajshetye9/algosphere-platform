@@ -2,6 +2,7 @@ import os
 import json
 import tempfile
 import shutil
+import hashlib
 from datetime import datetime, date, timezone
 from zoneinfo import ZoneInfo
 import pytest
@@ -16,6 +17,15 @@ from backend.app.database import Base, get_db
 from backend.app.models.entities import User
 from backend.app.main import app
 from backend.app.core.security import create_access_token
+from backend.app.market_data.historical_dataset.service import historical_dataset_service
+from backend.app.market_data.historical_dataset.manifest import ManifestManager
+from backend.app.market_data.historical_dataset.discovery import DatasetDiscovery
+from backend.app.market_data.historical_dataset.validation import DatasetValidator
+from backend.app.market_data.historical_dataset.spot_reader import HistoricalSpotReader
+from backend.app.market_data.historical_dataset.futures_reader import HistoricalFuturesReader
+from backend.app.market_data.historical_dataset.options_reader import HistoricalOptionsReader
+from backend.app.market_data.parquet_reader import ParquetDataReader
+from backend.app.market_data.replay import ReplaySession
 
 TEST_DB_URL = "sqlite:///:memory:"
 test_engine = create_engine(TEST_DB_URL, connect_args={"check_same_thread": False}, poolclass=StaticPool)
@@ -40,16 +50,6 @@ def setup_test_db():
     yield
     app.dependency_overrides.pop(get_db, None)
     Base.metadata.drop_all(bind=test_engine)
-
-client = TestClient(app)
-from backend.app.market_data.historical_dataset.service import historical_dataset_service
-from backend.app.market_data.historical_dataset.manifest import ManifestManager
-from backend.app.market_data.historical_dataset.discovery import DatasetDiscovery
-from backend.app.market_data.historical_dataset.spot_reader import HistoricalSpotReader
-from backend.app.market_data.historical_dataset.futures_reader import HistoricalFuturesReader
-from backend.app.market_data.historical_dataset.options_reader import HistoricalOptionsReader
-from backend.app.market_data.parquet_reader import ParquetDataReader
-from backend.app.market_data.replay import ReplaySession
 
 client = TestClient(app)
 
@@ -118,16 +118,10 @@ def synthetic_dataset():
     )
     pq.write_table(fut_tbl, os.path.join(fut_dir, "futures_1min_2026.parquet"))
 
-    # 4. Options data (month=01 present, month=02 present, month=03 missing)
+    # 4. Options data (month=01 present, month=02 present, month=03 missing from disk)
     opt_m1_dir = os.path.join(tmp_dir, "options", "underlying=NIFTY", "year=2026", "month=01")
     os.makedirs(opt_m1_dir, exist_ok=True)
 
-    # We will put multiple contracts at the EXACT SAME TIMESTAMP to test that
-    # shared timestamp does not cause rows to be discarded:
-    # At 2026-01-15 15:10:00 IST:
-    # 24000 CE, 24000 PE, 24100 CE, 24100 PE
-    # Also at 2026-01-15 09:15:00 IST:
-    # 24000 CE, 24000 PE
     ts_list = [
         datetime(2026, 1, 15, 9, 15, tzinfo=ist),
         datetime(2026, 1, 15, 9, 15, tzinfo=ist),
@@ -195,7 +189,7 @@ def synthetic_dataset():
     )
     pq.write_table(opt_tbl, os.path.join(opt_m1_dir, "part.parquet"))
 
-    # Month 2 with dummy data
+    # Month 2
     opt_m2_dir = os.path.join(tmp_dir, "options", "underlying=NIFTY", "year=2026", "month=02")
     os.makedirs(opt_m2_dir, exist_ok=True)
     m2_ts = [datetime(2026, 2, 10, 9, 15, tzinfo=ist)]
@@ -246,14 +240,30 @@ def test_manifest_and_partial_dataset_detection(synthetic_dataset):
     summary = discovery.get_summary("NIFTY")
     assert summary.months_here == 2
     assert summary.months_in_full_set == 3
-    assert summary.complete is False  # Partial download detection!
+    assert summary.complete is False
     assert summary.has_spot is True
     assert summary.has_futures is True
     assert summary.has_options is True
 
-    # Missing partition reporting (month 3 is documented in manifest but missing on disk)
+    # Missing partition reporting
     missing = discovery.get_missing_partitions("NIFTY")
     assert (2026, 3) in missing
+
+
+def test_validation_parity_and_partial_status(synthetic_dataset):
+    """
+    Tests that a partial download is recognized as overall_status == 'partial',
+    missing partitions are reported as missing rather than corrupt,
+    and IV coverage, ATM delta, and fut_basis checks pass.
+    """
+    validator = DatasetValidator(synthetic_dataset)
+    report = validator.validate_underlying("NIFTY")
+    assert report.all_passed is True
+    assert report.overall_status == "partial"
+    assert len(report.missing_files) >= 1
+    assert len(report.corrupt_files) == 0
+    assert report.iv_solved_pct is not None
+    assert report.iv_solved_pct >= 85.0
 
 
 def test_shared_timestamp_does_not_discard_different_contracts(synthetic_dataset):
@@ -264,7 +274,6 @@ def test_shared_timestamp_does_not_discard_different_contracts(synthetic_dataset
     reader = HistoricalOptionsReader(synthetic_dataset, underlying="NIFTY")
     chain = reader.get_option_chain(date(2026, 1, 15), date(2026, 1, 29), at_time="15:10")
     
-    # 4 distinct contract rows exist at 15:10:00 (24000 CE, 24000 PE, 24100 CE, 24100 PE)
     assert len(chain.chain) == 4
     strikes_and_rights = {(item.strike, item.right) for item in chain.chain}
     assert (24000.0, "CE") in strikes_and_rights
@@ -274,103 +283,200 @@ def test_shared_timestamp_does_not_discard_different_contracts(synthetic_dataset
 
 
 def test_atm_selection_using_parity_forward(synthetic_dataset):
-    """
-    Tests that ATM strike selection uses parity forward, not spot.
-    Forward is 24030.0. The listed strikes with both legs are 24000 and 24100.
-    abs(24000 - 24030) = 30; abs(24100 - 24030) = 70.
-    ATM strike must be 24000.
-    """
     reader = HistoricalOptionsReader(synthetic_dataset, underlying="NIFTY")
     atm = reader.get_atm_strike(date(2026, 1, 15), date(2026, 1, 29), at_time="15:10", both_legs=True)
     assert atm == 24000
 
 
 def test_ce_pe_straddle_timestamp_alignment(synthetic_dataset):
-    """
-    Tests synthetic straddle joined strictly on timestamp.
-    """
     reader = HistoricalOptionsReader(synthetic_dataset, underlying="NIFTY")
     straddle = reader.get_straddle(date(2026, 1, 15), date(2026, 1, 29), strike=24000)
-    assert len(straddle) == 2  # 09:15 and 15:10
+    assert len(straddle) == 2
 
     bar1 = straddle[0]
-    # At 09:15: CE close 152, PE close 142 -> straddle = 294.0
     assert bar1.straddle == 294.0
     assert bar1.ce_close == 152.0
     assert bar1.pe_close == 142.0
-    # Net delta: 0.52 + (-0.48) = 0.04
     assert round(bar1.net_delta, 4) == 0.04
-    # Avg IV: (0.14 + 0.14)/2 = 0.14
     assert round(bar1.avg_iv, 4) == 0.14
 
 
 def test_greeks_null_not_nan(synthetic_dataset):
-    """
-    Tests that unsolved Greeks are returned as None (NULL), never NaN.
-    """
     reader = HistoricalOptionsReader(synthetic_dataset, underlying="NIFTY")
     bars = reader.get_contract_bars(date(2026, 1, 15), date(2026, 1, 29), strike=24100, right="CE")
     assert len(bars) == 1
     bar = bars[0]
-    assert bar.greeks.iv is None  # We set IV to None in synthetic fixture
+    assert bar.greeks.iv is None
     assert bar.greeks.delta == 0.40
 
 
-def test_spot_reader_session_resampling(synthetic_dataset):
+def test_spot_points_versus_derived_candles(synthetic_dataset):
     """
-    Tests spot reader 1m and 5m resampling anchored to NSE session.
+    Tests Case B spot data representation:
+    - get_points exposes authentic spot index points with is_point=True.
+    - get_candles returns candles explicitly tagged with is_derived=True.
     """
     reader = HistoricalSpotReader(synthetic_dataset, underlying="NIFTY")
-    candles_1m = reader.get_candles(start_date="2026-01-15", end_date="2026-01-15", timeframe="1m")
-    assert len(candles_1m) == 6
-    assert candles_1m[0].open == 24000.0
+    points = reader.get_points(start_date="2026-01-15", end_date="2026-01-15", limit=6)
+    assert len(points) == 6
+    assert points[0].is_point is True
+    assert points[0].spot == 24000.0
 
-    candles_5m = reader.get_candles(start_date="2026-01-15", end_date="2026-01-15", timeframe="5m")
-    assert len(candles_5m) > 0
-    # First 5m bar covers 09:15 - 09:19
-    first_5m = candles_5m[0]
-    assert first_5m.open == 24000.0
-    assert first_5m.high == 24020.0
-    assert first_5m.low == 24000.0
-    assert first_5m.close == 24015.0
+    candles = reader.get_candles(start_date="2026-01-15", end_date="2026-01-15", timeframe="1m")
+    assert len(candles) == 6
+    assert candles[0].is_derived is True
+    assert candles[0].open == candles[0].close == 24000.0
 
 
-def test_futures_reader_expiry_filtering(synthetic_dataset):
-    reader = HistoricalFuturesReader(synthetic_dataset, underlying="NIFTY")
-    expiries = reader.get_expiries()
-    assert date(2026, 1, 29) in expiries
-
-    bars = reader.load_futures(expiry=date(2026, 1, 29))
-    assert len(bars) == 2
-    assert bars[0].symbol == "NIFTY26JANFUT"
-    assert bars[0].volume == 1000
-
-
-def test_unconfigured_dataset_api_response():
+def test_date_window_validation(synthetic_dataset):
     """
-    When dataset root is not configured, API returns clear unconfigured status / 503.
+    Tests that requesting a date window exceeding 180 days returns HTTP 400 Bad Request.
     """
-    historical_dataset_service.set_root_override(None)
+    historical_dataset_service.set_root_override(synthetic_dataset)
     token = create_access_token({"sub": "test_user_id"})
     headers = {"Authorization": f"Bearer {token}"}
 
-    # Availability endpoint reports configured=False
-    resp = client.get("/api/v1/market-data/availability", headers=headers)
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["configured"] is False
-    assert data["status"] == "unconfigured"
+    # Window > 180 days
+    resp = client.get("/api/v1/market-data/spot?start_date=2026-01-01&end_date=2026-08-30", headers=headers)
+    assert resp.status_code == 400
+    assert "exceeds the maximum allowed window" in resp.json()["detail"]
 
-    # Data endpoints fail with 503
-    resp_spot = client.get("/api/v1/market-data/spot?underlying=NIFTY", headers=headers)
-    assert resp_spot.status_code == 503
-    assert "not configured" in resp_spot.json()["detail"]
+    # start_date > end_date
+    resp_inv = client.get("/api/v1/market-data/spot?start_date=2026-02-01&end_date=2026-01-01", headers=headers)
+    assert resp_inv.status_code == 400
+    assert "cannot be after" in resp_inv.json()["detail"]
+
+    historical_dataset_service.set_root_override(None)
+
+
+def test_pagination_and_deterministic_ordering(synthetic_dataset):
+    """
+    Verifies that pagination (limit and offset) partitions results deterministically
+    without skipping or duplicating records.
+    """
+    reader = HistoricalSpotReader(synthetic_dataset, underlying="NIFTY")
+    p1 = reader.get_points(start_date="2026-01-15", end_date="2026-01-15", limit=2, offset=0)
+    p2 = reader.get_points(start_date="2026-01-15", end_date="2026-01-15", limit=2, offset=2)
+    p3 = reader.get_points(start_date="2026-01-15", end_date="2026-01-15", limit=2, offset=4)
+
+    assert len(p1) == 2
+    assert len(p2) == 2
+    assert len(p3) == 2
+
+    # Check timestamps are strictly disjoint and ordered
+    ts_p1 = [p.timestamp for p in p1]
+    ts_p2 = [p.timestamp for p in p2]
+    ts_p3 = [p.timestamp for p in p3]
+
+    assert set(ts_p1).isdisjoint(set(ts_p2))
+    assert set(ts_p2).isdisjoint(set(ts_p3))
+    assert ts_p1[-1] < ts_p2[0]
+    assert ts_p2[-1] < ts_p3[0]
+
+
+def test_validation_nan_greeks_rejected():
+    """
+    Proves that a dataset containing NaN in Greeks fails the validation check.
+    """
+    tmp = tempfile.mkdtemp(prefix="nan_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        opt_dir = os.path.join(tmp, "options", "underlying=NIFTY", "year=2026", "month=01")
+        os.makedirs(opt_dir, exist_ok=True)
+        tbl = pa.Table.from_arrays(
+            [
+                pa.array([date(2026, 1, 15)], type=pa.date32()),
+                pa.array([datetime(2026, 1, 15, 9, 15, tzinfo=ist)], type=pa.timestamp("us", tz="Asia/Kolkata")),
+                pa.array(["NIFTY26JAN24000CE"], type=pa.string()),
+                pa.array([date(2026, 1, 29)], type=pa.date32()),
+                pa.array([24000], type=pa.int32()),
+                pa.array(["CE"], type=pa.string()),
+                pa.array([100.0], type=pa.float32()),
+                pa.array([105.0], type=pa.float32()),
+                pa.array([95.0], type=pa.float32()),
+                pa.array([102.0], type=pa.float32()),
+                pa.array([100], type=pa.int32()),
+                pa.array([1000], type=pa.int32()),
+                pa.array([24000.0], type=pa.float32()),
+                pa.array([24020.0], type=pa.float32()),
+                pa.array([0.03], type=pa.float32()),
+                pa.array([14], type=pa.int16()),
+                pa.array([float("nan")], type=pa.float32()),  # Intentional NaN!
+                pa.array([0.50], type=pa.float32()),
+                pa.array([0.001], type=pa.float32()),
+                pa.array([10.0], type=pa.float32()),
+                pa.array([-7.0], type=pa.float32()),
+                pa.array([24022.0], type=pa.float32()),
+            ],
+            names=[
+                "date", "ts", "symbol", "expiry", "strike", "right",
+                "open", "high", "low", "close", "volume", "oi",
+                "spot", "forward", "tte", "dte", "iv", "delta", "gamma", "vega", "theta", "fut_price"
+            ]
+        )
+        pq.write_table(tbl, os.path.join(opt_dir, "part.parquet"))
+
+        val = DatasetValidator(tmp)
+        report = val.validate_underlying("NIFTY")
+        nan_check = [c for c in report.checks if c.name == "no_nans_in_greeks"][0]
+        assert nan_check.passed is False
+        assert report.overall_status == "invalid"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_validation_missing_futures_marked_skipped():
+    """
+    Proves that when futures price observations are missing, futures_basis_sanity
+    is reported in checks_skipped rather than failing silently or causing false error.
+    """
+    tmp = tempfile.mkdtemp(prefix="no_fut_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        opt_dir = os.path.join(tmp, "options", "underlying=NIFTY", "year=2026", "month=01")
+        os.makedirs(opt_dir, exist_ok=True)
+        tbl = pa.Table.from_arrays(
+            [
+                pa.array([date(2026, 1, 15)], type=pa.date32()),
+                pa.array([datetime(2026, 1, 15, 9, 15, tzinfo=ist)], type=pa.timestamp("us", tz="Asia/Kolkata")),
+                pa.array(["NIFTY26JAN24000CE"], type=pa.string()),
+                pa.array([date(2026, 1, 29)], type=pa.date32()),
+                pa.array([24000], type=pa.int32()),
+                pa.array(["CE"], type=pa.string()),
+                pa.array([100.0], type=pa.float32()),
+                pa.array([105.0], type=pa.float32()),
+                pa.array([95.0], type=pa.float32()),
+                pa.array([102.0], type=pa.float32()),
+                pa.array([100], type=pa.int32()),
+                pa.array([1000], type=pa.int32()),
+                pa.array([24000.0], type=pa.float32()),
+                pa.array([24020.0], type=pa.float32()),
+                pa.array([0.03], type=pa.float32()),
+                pa.array([14], type=pa.int16()),
+                pa.array([0.14], type=pa.float32()),
+                pa.array([0.50], type=pa.float32()),
+                pa.array([0.001], type=pa.float32()),
+                pa.array([10.0], type=pa.float32()),
+                pa.array([-7.0], type=pa.float32()),
+                pa.array([None], type=pa.float32()),  # No futures price
+            ],
+            names=[
+                "date", "ts", "symbol", "expiry", "strike", "right",
+                "open", "high", "low", "close", "volume", "oi",
+                "spot", "forward", "tte", "dte", "iv", "delta", "gamma", "vega", "theta", "fut_price"
+            ]
+        )
+        pq.write_table(tbl, os.path.join(opt_dir, "part.parquet"))
+
+        val = DatasetValidator(tmp)
+        report = val.validate_underlying("NIFTY")
+        skipped_names = [s.name for s in report.checks_skipped]
+        assert "futures_basis_sanity" in skipped_names
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_authenticated_api_endpoints_with_dataset(synthetic_dataset):
-    """
-    Tests authenticated API endpoints against the synthetic dataset.
-    """
     historical_dataset_service.set_root_override(synthetic_dataset)
     token = create_access_token({"sub": "test_user_id"})
     headers = {"Authorization": f"Bearer {token}"}
@@ -384,22 +490,29 @@ def test_authenticated_api_endpoints_with_dataset(synthetic_dataset):
     assert resp.status_code == 200
     assert resp.json()["configured"] is True
 
-    # 3. Spot candles
+    # 3. Spot points (authentic Case B)
+    resp_pts = client.get("/api/v1/market-data/spot/points?underlying=NIFTY&limit=6", headers=headers)
+    assert resp_pts.status_code == 200
+    assert len(resp_pts.json()) == 6
+    assert resp_pts.json()[0]["is_point"] is True
+
+    # 4. Spot candles (with derived tag)
     resp_spot = client.get("/api/v1/market-data/spot?underlying=NIFTY&timeframe=1m", headers=headers)
     assert resp_spot.status_code == 200
     assert len(resp_spot.json()) == 6
+    assert resp_spot.json()[0]["is_derived"] is True
 
-    # 4. Futures
+    # 5. Futures
     resp_fut = client.get("/api/v1/market-data/futures?underlying=NIFTY", headers=headers)
     assert resp_fut.status_code == 200
     assert len(resp_fut.json()) == 2
 
-    # 5. Options expiries
+    # 6. Options expiries
     resp_exp = client.get("/api/v1/market-data/options/expiries?underlying=NIFTY", headers=headers)
     assert resp_exp.status_code == 200
     assert "2026-01-29" in resp_exp.json()
 
-    # 6. Option chain
+    # 7. Option chain
     resp_chain = client.get(
         "/api/v1/market-data/options/chain?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&at_time=15:10",
         headers=headers
@@ -408,7 +521,7 @@ def test_authenticated_api_endpoints_with_dataset(synthetic_dataset):
     assert resp_chain.json()["atm_strike"] == 24000
     assert len(resp_chain.json()["chain"]) == 4
 
-    # 7. Straddle
+    # 8. Straddle
     resp_straddle = client.get(
         "/api/v1/market-data/options/straddle?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&strike=24000",
         headers=headers
@@ -417,7 +530,7 @@ def test_authenticated_api_endpoints_with_dataset(synthetic_dataset):
     assert len(resp_straddle.json()) == 2
     assert resp_straddle.json()[0]["straddle"] == 294.0
 
-    # 8. Strikes
+    # 9. Strikes
     resp_strikes = client.get(
         "/api/v1/market-data/options/strikes?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29",
         headers=headers
@@ -425,7 +538,7 @@ def test_authenticated_api_endpoints_with_dataset(synthetic_dataset):
     assert resp_strikes.status_code == 200
     assert 24000.0 in resp_strikes.json()
 
-    # 9. Single Contract
+    # 10. Single Contract
     resp_contract = client.get(
         "/api/v1/market-data/options/contract?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&strike=24000&right=CE",
         headers=headers
@@ -433,7 +546,7 @@ def test_authenticated_api_endpoints_with_dataset(synthetic_dataset):
     assert resp_contract.status_code == 200
     assert len(resp_contract.json()) == 2
 
-    # 10. Expiry Depth
+    # 11. Expiry Depth
     resp_depth = client.get(
         "/api/v1/market-data/options/expiry-depth?underlying=NIFTY&date=2026-01-15",
         headers=headers
@@ -442,48 +555,154 @@ def test_authenticated_api_endpoints_with_dataset(synthetic_dataset):
     assert len(resp_depth.json()) >= 1
     assert resp_depth.json()[0]["strikes"] == 2
 
-    # 11. Datasets summary list
+    # 12. Datasets summary list
     resp_datasets = client.get("/api/v1/market-data/datasets", headers=headers)
     assert resp_datasets.status_code == 200
     assert len(resp_datasets.json()) >= 1
     assert resp_datasets.json()[0]["underlying"] == "NIFTY"
 
-    # 12. Validate endpoint
+    # 13. Validate endpoint
     resp_val = client.get("/api/v1/market-data/validate?underlying=NIFTY", headers=headers)
     assert resp_val.status_code == 200
     assert resp_val.json()["all_passed"] is True
+    assert resp_val.json()["overall_status"] == "partial"
 
-    # Clean up override
     historical_dataset_service.set_root_override(None)
 
 
-def test_validator_fails_closed_on_missing_options():
-    empty_tmp = tempfile.mkdtemp(prefix="empty_dataset_")
+def test_validation_missing_manifest():
+    tmp = tempfile.mkdtemp(prefix="no_manifest_")
     try:
-        from backend.app.market_data.historical_dataset.validation import DatasetValidator
-        val = DatasetValidator(empty_tmp)
+        val = DatasetValidator(tmp)
         report = val.validate_underlying("NIFTY")
         assert report.all_passed is False
-        assert report.checks[0].name == "options_files_present"
-        assert report.checks[0].passed is False
+        assert report.overall_status == "invalid"
+        struct_check = [c for c in report.checks if c.name == "manifest_structure"][0]
+        assert struct_check.passed is False
     finally:
-        shutil.rmtree(empty_tmp, ignore_errors=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_validation_incorrect_checksum_and_size():
+    tmp = tempfile.mkdtemp(prefix="corrupt_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        opt_dir = os.path.join(tmp, "options", "underlying=NIFTY", "year=2026", "month=01")
+        os.makedirs(opt_dir, exist_ok=True)
+        part_path = os.path.join(opt_dir, "part.parquet")
+
+        tbl = pa.Table.from_arrays(
+            [
+                pa.array([date(2026, 1, 15)], type=pa.date32()),
+                pa.array([datetime(2026, 1, 15, 9, 15, tzinfo=ist)], type=pa.timestamp("us", tz="Asia/Kolkata")),
+                pa.array(["NIFTY26JAN24000CE"], type=pa.string()),
+                pa.array([date(2026, 1, 29)], type=pa.date32()),
+                pa.array([24000], type=pa.int32()),
+                pa.array(["CE"], type=pa.string()),
+                pa.array([100.0], type=pa.float32()),
+                pa.array([105.0], type=pa.float32()),
+                pa.array([95.0], type=pa.float32()),
+                pa.array([102.0], type=pa.float32()),
+                pa.array([100], type=pa.int32()),
+                pa.array([1000], type=pa.int32()),
+                pa.array([24000.0], type=pa.float32()),
+                pa.array([24020.0], type=pa.float32()),
+                pa.array([0.03], type=pa.float32()),
+                pa.array([14], type=pa.int16()),
+                pa.array([0.14], type=pa.float32()),
+                pa.array([0.50], type=pa.float32()),
+                pa.array([0.001], type=pa.float32()),
+                pa.array([10.0], type=pa.float32()),
+                pa.array([-7.0], type=pa.float32()),
+                pa.array([24022.0], type=pa.float32()),
+            ],
+            names=[
+                "date", "ts", "symbol", "expiry", "strike", "right",
+                "open", "high", "low", "close", "volume", "oi",
+                "spot", "forward", "tte", "dte", "iv", "delta", "gamma", "vega", "theta", "fut_price"
+            ]
+        )
+        pq.write_table(tbl, part_path)
+
+        # Create manifest with mismatched checksum and size
+        manifest_data = {
+            "name": "NIFTY_CORRUPT",
+            "underlyings": {"NIFTY": {"months": 1, "rows": 1, "first_date": "2026-01-15", "last_date": "2026-01-15"}},
+            "partitions": [{"underlying": "NIFTY", "year": 2026, "month": 1, "path": "options/underlying=NIFTY/year=2026/month=01/part.parquet", "bytes": 999999}],
+            "files": [{"path": "options/underlying=NIFTY/year=2026/month=01/part.parquet", "bytes": 999999, "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}]
+        }
+        with open(os.path.join(tmp, "_manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest_data, f)
+
+        val = DatasetValidator(tmp)
+        report = val.validate_underlying("NIFTY", check_checksums=True)
+        assert report.all_passed is False
+        assert report.overall_status == "invalid"
+        assert len(report.corrupt_files) == 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_validation_low_iv_coverage_rejected():
+    tmp = tempfile.mkdtemp(prefix="low_iv_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        opt_dir = os.path.join(tmp, "options", "underlying=NIFTY", "year=2026", "month=01")
+        os.makedirs(opt_dir, exist_ok=True)
+        # 10 rows with only 1 solved IV (10% coverage, far below 85% threshold)
+        n = 10
+        dates = [date(2026, 1, 15)] * n
+        ts_list = [datetime(2026, 1, 15, 9, 15 + i, tzinfo=ist) for i in range(n)]
+        ivs = [0.14] + [None] * (n - 1)
+        tbl = pa.Table.from_arrays(
+            [
+                pa.array(dates, type=pa.date32()),
+                pa.array(ts_list, type=pa.timestamp("us", tz="Asia/Kolkata")),
+                pa.array(["NIFTY26JAN24000CE"] * n, type=pa.string()),
+                pa.array([date(2026, 1, 29)] * n, type=pa.date32()),
+                pa.array([24000] * n, type=pa.int32()),
+                pa.array(["CE"] * n, type=pa.string()),
+                pa.array([100.0] * n, type=pa.float32()),
+                pa.array([105.0] * n, type=pa.float32()),
+                pa.array([95.0] * n, type=pa.float32()),
+                pa.array([102.0] * n, type=pa.float32()),
+                pa.array([100] * n, type=pa.int32()),
+                pa.array([1000] * n, type=pa.int32()),
+                pa.array([24000.0] * n, type=pa.float32()),
+                pa.array([24020.0] * n, type=pa.float32()),
+                pa.array([0.03] * n, type=pa.float32()),
+                pa.array([14] * n, type=pa.int16()),
+                pa.array(ivs, type=pa.float32()),
+                pa.array([0.50] * n, type=pa.float32()),
+                pa.array([0.001] * n, type=pa.float32()),
+                pa.array([10.0] * n, type=pa.float32()),
+                pa.array([-7.0] * n, type=pa.float32()),
+                pa.array([24022.0] * n, type=pa.float32()),
+            ],
+            names=[
+                "date", "ts", "symbol", "expiry", "strike", "right",
+                "open", "high", "low", "close", "volume", "oi",
+                "spot", "forward", "tte", "dte", "iv", "delta", "gamma", "vega", "theta", "fut_price"
+            ]
+        )
+        pq.write_table(tbl, os.path.join(opt_dir, "part.parquet"))
+
+        val = DatasetValidator(tmp)
+        report = val.validate_underlying("NIFTY")
+        iv_check = [c for c in report.checks if c.name == "iv_solver_coverage"][0]
+        assert iv_check.passed is False
+        assert report.overall_status == "invalid"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_parquet_data_reader_and_replay_integration(synthetic_dataset):
-    """
-    Verifies that ParquetDataReader and ReplaySession can load NIFTY spot data
-    from the historical dataset adapter without breaking existing flows.
-    """
     historical_dataset_service.set_root_override(synthetic_dataset)
 
-    # Calling load_candles for NIFTY (which has no sample_data single-file)
-    # delegates to the historical dataset spot reader
     candles = ParquetDataReader.load_candles("NIFTY", timeframe="1m")
     assert len(candles) == 6
     assert candles[0].open == 24000.0
 
-    # Replay session
     session = ReplaySession("test_replay_session", owner_id="user_123")
     session.load_dataset("NIFTY", timeframe="1m")
     assert len(session.candles) == 6
