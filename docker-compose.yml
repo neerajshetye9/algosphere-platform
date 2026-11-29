@@ -1,0 +1,34 @@
+version: '3.8'
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: algosphere-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - ENVIRONMENT=production
+      - DATABASE_URL=sqlite:///./algosphere.db
+      - SECRET_KEY=algosphere_super_secret_jwt_key_change_in_production_32char
+      - LOCAL_PARQUET_DIR=/app/data-pipelines/sample_data
+      - CORS_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000","capacitor://localhost","ionic://localhost"]
+    volumes:
+      - ./backend_data:/app/data
+      - ./data-pipelines/sample_data:/app/data-pipelines/sample_data
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: algosphere-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8000/api/v1
+      - NEXT_PUBLIC_WS_URL=ws://localhost:8000/ws/market
+    depends_on:
+      - backend
+    restart: unless-stopped
