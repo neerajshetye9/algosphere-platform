@@ -1,0 +1,105 @@
+import asyncio
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from backend.app.config import settings
+from backend.app.database import engine, Base, SessionLocal
+from backend.app.core.logging import logger
+from backend.app.websocket.manager import ws_manager
+from backend.app.market_data.replay import replay_manager
+from backend.app.api.routes.market import seed_instruments_if_empty
+
+# Include all route modules
+from backend.app.api.routes.auth import router as auth_router
+from backend.app.api.routes.market import router as market_router
+from backend.app.api.routes.watchlists import router as watchlists_router
+from backend.app.api.routes.strategies import router as strategies_router
+from backend.app.api.routes.backtests import router as backtests_router
+from backend.app.api.routes.orders import router as orders_router
+from backend.app.api.routes.portfolio import router as portfolio_router
+from backend.app.api.routes.analytics import router as analytics_router
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup: create DB tables if not present
+    logger.info("Initializing AlgoSphere database tables...")
+    Base.metadata.create_all(bind=engine)
+    
+    db = SessionLocal()
+    try:
+        seed_instruments_if_empty(db)
+    finally:
+        db.close()
+
+    # Wire replay manager to broadcast quotes directly through ws_manager
+    async def on_replay_quote(quote):
+        await ws_manager.broadcast_quote(quote)
+
+    replay_manager.subscribe(on_replay_quote)
+    logger.info("AlgoSphere backend service started successfully.")
+    yield
+    # Shutdown
+    await replay_manager.stop()
+    logger.info("AlgoSphere backend service stopped.")
+
+
+app = FastAPI(
+    title="AlgoSphere API",
+    description="Full-Stack Algorithmic Trading Research & Paper-Trading Platform",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# CORS configuration
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS if settings.CORS_ORIGINS else ["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# API Routers under /api/v1
+app.include_router(auth_router, prefix="/api/v1")
+app.include_router(market_router, prefix="/api/v1")
+app.include_router(watchlists_router, prefix="/api/v1")
+app.include_router(strategies_router, prefix="/api/v1")
+app.include_router(backtests_router, prefix="/api/v1")
+app.include_router(orders_router, prefix="/api/v1")
+app.include_router(portfolio_router, prefix="/api/v1")
+app.include_router(analytics_router, prefix="/api/v1")
+
+
+@app.get("/health")
+@app.get("/api/v1/health")
+def health_check():
+    return {
+        "status": "healthy",
+        "service": "AlgoSphere Trading Platform",
+        "environment": settings.ENVIRONMENT,
+        "mode": "PAPER_TRADING_ONLY",
+        "real_broker_connected": False
+    }
+
+
+@app.websocket("/ws/market")
+async def websocket_market_endpoint(websocket: WebSocket):
+    await ws_manager.connect(websocket)
+    try:
+        while True:
+            data = await websocket.receive_json()
+            action = data.get("action")
+            if action == "subscribe":
+                symbols = data.get("symbols", [])
+                ws_manager.subscribe(websocket, symbols)
+            elif action == "unsubscribe":
+                symbols = data.get("symbols", [])
+                ws_manager.unsubscribe(websocket, symbols)
+            elif action == "ping":
+                await websocket.send_json({"type": "pong"})
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception as e:
+        logger.warning(f"WebSocket client exception: {e}")
+        ws_manager.disconnect(websocket)
