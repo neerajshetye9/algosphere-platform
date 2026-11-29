@@ -96,19 +96,30 @@ def test_production_secret_fails_closed():
     with pytest.raises(ValueError):
         Settings(
             ENVIRONMENT="production",
-            SECRET_KEY="algosphere_super_secret_jwt_key_change_in_production_32char"
+            SECRET_KEY="algosphere_super_secret_jwt_key_change_in_production_32char",
+            INTERNAL_INGESTION_SECRET="a_very_secure_and_cryptographically_strong_random_ingest_key_32"
         )
 
     with pytest.raises(ValueError):
         Settings(
             ENVIRONMENT="production",
-            SECRET_KEY="short_key"
+            SECRET_KEY="short_key",
+            INTERNAL_INGESTION_SECRET="a_very_secure_and_cryptographically_strong_random_ingest_key_32"
         )
 
-    # Production with strong 32+ character key succeeds
+    # Production with default internal ingestion secret fails
+    with pytest.raises(ValueError):
+        Settings(
+            ENVIRONMENT="production",
+            SECRET_KEY="a_very_secure_and_cryptographically_strong_random_key_here_32",
+            INTERNAL_INGESTION_SECRET="algosphere_dev_internal_ingestion_key_32char"
+        )
+
+    # Production with strong 32+ character keys succeeds
     valid_prod = Settings(
         ENVIRONMENT="production",
-        SECRET_KEY="a_very_secure_and_cryptographically_strong_random_key_here_32"
+        SECRET_KEY="a_very_secure_and_cryptographically_strong_random_key_here_32",
+        INTERNAL_INGESTION_SECRET="a_very_secure_and_cryptographically_strong_random_ingest_key_32"
     )
     assert valid_prod.ENVIRONMENT == "production"
 
@@ -358,6 +369,7 @@ def test_system_session_ownership_bypass_closed():
 async def test_websocket_replay_quote_isolation():
     from backend.app.websocket.manager import ConnectionManager
     from backend.app.schemas.schemas import MarketQuote
+    from backend.app.market_data.replay import replay_manager
     from unittest.mock import AsyncMock
 
     cm = ConnectionManager()
@@ -365,13 +377,17 @@ async def test_websocket_replay_quote_isolation():
     ws_session_1 = AsyncMock()
     ws_session_2 = AsyncMock()
 
-    await cm.connect(ws_general)
-    await cm.connect(ws_session_1)
-    await cm.connect(ws_session_2)
+    await cm.connect(ws_general, user_id="user_ws_gen")
+    await cm.connect(ws_session_1, user_id="user_ws_1")
+    await cm.connect(ws_session_2, user_id="user_ws_2")
+
+    # Create session owned by user_ws_1
+    sess_1 = replay_manager.get_or_create_session("session_123", owner_id="user_ws_1")
+    assert sess_1.owner_id == "user_ws_1"
 
     cm.subscribe(ws_general, ["NIFTY50"])
-    cm.subscribe_replay(ws_session_1, "session_123")
-    cm.subscribe_replay(ws_session_2, "session_456")
+    success, _ = cm.subscribe_replay(ws_session_1, "session_123")
+    assert success is True
 
     # Broadcast replay quote for session_123
     replay_quote = MarketQuote(
