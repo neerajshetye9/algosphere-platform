@@ -65,14 +65,24 @@ def main():
         status_tag = "[PASS]" if c.passed else "[FAIL]"
         print(f"  {status_tag} {c.name:<25}: {c.message}")
 
+    if report.checks_skipped:
+        print("\nSkipped Checks:")
+        for s in report.checks_skipped:
+            print(f"  [SKIP] {s.name:<25}: {s.reason}")
+
+    if report.corrupt_files:
+        print("\nCorrupt Files Detected:")
+        for cf in report.corrupt_files:
+            print(f"  ! {cf}")
+
     print("\n" + "=" * 70)
-    if report.all_passed:
-        print("RESULT: SUCCESS - Dataset is valid and ready for research and backtesting.")
-        print("=" * 70)
+    print(f"OVERALL STATUS: {report.overall_status.upper()}")
+    print(f"SUMMARY: {report.summary}")
+    print("=" * 70)
+
+    if report.overall_status in ("valid", "partial") and report.all_passed:
         sys.exit(0)
     else:
-        print("RESULT: WARNING/FAILURE - Some validation checks did not pass.")
-        print("=" * 70)
         sys.exit(1)
 
 if __name__ == "__main__":
