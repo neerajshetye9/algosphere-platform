@@ -4,12 +4,14 @@ from sqlalchemy.orm import Session
 from backend.app.database import get_db
 from backend.app.models.entities import Instrument, User
 from backend.app.schemas.schemas import InstrumentSchema, Candle, MarketQuote, ReplayControlRequest
-from backend.app.dependencies import get_current_user
+from backend.app.dependencies import get_current_user, get_current_user_optional
 from backend.app.market_data.parquet_reader import ParquetDataReader
 from backend.app.market_data.replay import replay_manager
 from backend.app.indicators.engine import IndicatorEngine
 
 router = APIRouter(prefix="/market", tags=["Market Data"])
+
+LICENSED_DATASET_SYMBOLS = {"NIFTY", "NIFTY50", "BANKNIFTY", "SENSEX"}
 
 DEFAULT_INSTRUMENTS = [
     {"symbol": "NIFTY50", "name": "Nifty 50 Index", "exchange": "NSE", "asset_class": "INDEX", "tick_size": 0.05, "lot_size": 50},
@@ -36,12 +38,18 @@ def get_instruments(db: Session = Depends(get_db)):
     return db.query(Instrument).filter(Instrument.is_active == True).all()
 
 @router.get("/quotes", response_model=List[MarketQuote])
-def get_quotes(symbols: Optional[str] = Query(None, description="Comma separated symbols")):
+def get_quotes(
+    symbols: Optional[str] = Query(None, description="Comma separated symbols"),
+    current_user: Optional[User] = Depends(get_current_user_optional)
+):
     target_symbols = symbols.split(",") if symbols else [i["symbol"] for i in DEFAULT_INSTRUMENTS]
     quotes: List[MarketQuote] = []
     
     for s in target_symbols:
         s_clean = s.strip().upper()
+        if s_clean in LICENSED_DATASET_SYMBOLS and current_user is None:
+            # Skip unauthenticated access to licensed dataset
+            continue
         try:
             candles = ParquetDataReader.load_candles(s_clean, limit=2)
             if candles:
@@ -76,11 +84,19 @@ def get_candles(
     timeframe: str = Query("5m", description="Timeframe: 1m, 5m, 15m, 30m, 1h, 1d"),
     start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    limit: Optional[int] = Query(500, description="Max candles to return")
+    limit: Optional[int] = Query(500, description="Max candles to return"),
+    current_user: Optional[User] = Depends(get_current_user_optional)
 ):
+    sym_upper = symbol.strip().upper()
+    if sym_upper in LICENSED_DATASET_SYMBOLS and current_user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Authentication required to access licensed historical market dataset"
+        )
+
     try:
         return ParquetDataReader.load_candles(
-            symbol=symbol.upper(),
+            symbol=sym_upper,
             start_date=start_date,
             end_date=end_date,
             timeframe=timeframe,

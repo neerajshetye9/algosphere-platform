@@ -75,16 +75,33 @@ class HistoricalDatasetService:
 
         discovery = DatasetDiscovery(root)
         underlyings = discovery.discover_underlyings()
+        if not discovery.discovered_roots:
+            return DatasetAvailabilityResponse(
+                configured=True,
+                status="empty",
+                dataset_root_configured=True,
+                underlyings=[],
+                message="Configured directory exists but contains no valid dataset roots or Parquet data."
+            )
+
         summaries: List[DatasetSummary] = []
+        has_conflicts = False
         for u in underlyings:
+            if discovery.detect_conflicts(u):
+                has_conflicts = True
             summaries.append(discovery.get_summary(u))
+
+        status_val = "conflict" if has_conflicts else ("ready" if summaries else "empty")
+        msg = f"Found {len(summaries)} historical underlying dataset(s) across {len(discovery.discovered_roots)} root(s)."
+        if has_conflicts:
+            msg += " Warning: Conflicting partition ownership detected across roots."
 
         return DatasetAvailabilityResponse(
             configured=True,
-            status="ready",
+            status=status_val,
             dataset_root_configured=True,
             underlyings=summaries,
-            message=f"Found {len(summaries)} historical underlying dataset(s) across {len(discovery.discovered_roots)} root(s)."
+            message=msg
         )
 
     def validate_dataset(self, underlying: str = "NIFTY", check_checksums: bool = False) -> DatasetValidationReport:

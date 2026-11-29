@@ -66,18 +66,18 @@ class DatasetValidator:
 
             for rec in expected_files:
                 rel = rec.get("path", "").replace("\\", "/")
-                res = r.manifest.verify_file(rel)
+                res = r.manifest.verify_file(rel, check_checksum=check_checksums)
                 status = res.get("status")
                 if status == "missing":
                     missing_files.append(rel)
-                elif status in ("size_mismatch", "checksum_failed"):
+                elif status in ("size_mismatch", "checksum_failed", "path_traversal"):
                     corrupt_files.append(rel)
 
             if corrupt_files:
                 checks.append(ValidationCheckResult(
                     name="file_integrity",
                     passed=False,
-                    message=f"{len(corrupt_files)} file(s) in {r.name} failed size/checksum integrity checks",
+                    message=f"{len(corrupt_files)} file(s) in {r.name} failed size/checksum/security checks",
                     details={"corrupt_files": corrupt_files}
                 ))
             elif expected_files:
@@ -88,168 +88,167 @@ class DatasetValidator:
                     message=f"{checked_count} file(s) in {r.name} verified intact ({len(missing_files)} missing from catalog)"
                 ))
 
-        # 3. Partition Discovery on Disk
+            if check_checksums:
+                checks.append(ValidationCheckResult(
+                    name="sha256_checksum_verification",
+                    passed=(len(corrupt_files) == 0),
+                    message=f"Full SHA256 checksum verification completed for {r.name}."
+                ))
+            else:
+                checks_skipped.append(ValidationSkippedCheck(
+                    name="sha256_checksum_verification",
+                    reason="Quick validation mode: SHA256 hashing skipped (pass check_checksums=True to compute)"
+                ))
+
+        # 3. Category Discovery & Partition Checking
+        has_options = r.has_options(u)
+        has_spot = r.has_spot(u)
+        has_futures = r.has_futures(u)
+
         opt_glob = r.get_options_glob(u)
         files_on_disk = sorted(glob.glob(opt_glob))
 
-        if not files_on_disk:
-            checks.append(ValidationCheckResult(
-                name="options_files_present",
-                passed=False,
-                message=f"No options partitions found for {u} in {r.name} under {r.root_path}"
-            ))
-            report = DatasetValidationReport(
-                underlying=u,
-                overall_status="invalid",
-                all_passed=False,
-                checks=checks,
-                checks_skipped=checks_skipped,
-                missing_files=missing_files,
-                corrupt_files=corrupt_files,
-                warnings=warnings,
-                summary=f"Validation failed for {r.name}: missing options data"
-            )
-            child_rep = ChildRootValidationReport(
-                root_name=r.name,
-                root_path=r.root_path,
-                overall_status="invalid",
-                all_passed=False,
-                checks=checks,
-                checks_skipped=checks_skipped,
-                missing_files=missing_files,
-                corrupt_files=corrupt_files,
-                total_rows=None,
-                iv_solved_pct=None,
-                summary=f"Validation failed for {r.name}: missing options data"
-            )
-            return report, child_rep
-
+        # Check category availability
+        category_status = f"Categories in {r.name} for {u} — Spot: {has_spot}, Futures: {has_futures}, Options: {has_options}"
         checks.append(ValidationCheckResult(
-            name="options_files_present",
-            passed=True,
-            message=f"Found {len(files_on_disk)} monthly partition files on disk in {r.name}"
+            name="category_availability",
+            passed=(has_options or has_spot or has_futures),
+            message=category_status
         ))
 
-        # 4. Parquet Schema & Content Sanity Checks
-        try:
-            lf = pl.scan_parquet(opt_glob, hive_partitioning=True)
-            schema = lf.collect_schema()
-            col_names = set(schema.names())
-
-            # Check 4A: ATM Delta Sanity
-            if {"strike", "forward", "dte", "delta"} <= col_names:
-                atm = lf.filter(
-                    (pl.col("strike") / pl.col("forward")).is_between(0.99, 1.01)
-                    & (pl.col("dte") > 5)
-                    & pl.col("delta").is_not_null()
-                )
-                agg = atm.select([
-                    pl.col("delta").abs().mean().alias("abs_delta"),
-                    pl.col("iv").mean().alias("iv"),
-                    pl.len().alias("n")
-                ]).collect()
-
-                n = agg["n"][0]
-                if n > 0 and agg["abs_delta"][0] is not None:
-                    abs_delta = float(agg["abs_delta"][0])
-                    passed_delta = 0.42 <= abs_delta <= 0.58
-                    checks.append(ValidationCheckResult(
-                        name="atm_delta_sanity",
-                        passed=passed_delta,
-                        message=f"{r.name}: ATM |delta| = {abs_delta:.4f} (target ~ 0.50, valid range 0.42-0.58)",
-                        details={"abs_delta": abs_delta, "atm_rows": n}
-                    ))
-                else:
-                    checks.append(ValidationCheckResult(
-                        name="atm_delta_sanity",
-                        passed=False,
-                        message=f"{r.name}: No valid ATM observations found to check delta"
-                    ))
-            else:
-                checks_skipped.append(ValidationSkippedCheck(
-                    name="atm_delta_sanity",
-                    reason="Required columns (strike, forward, dte, delta) not present in schema"
-                ))
-
-            # Check 4B: Aggregates
-            exprs = [
-                pl.len().alias("tot"),
-                pl.col("iv").is_not_null().sum().alias("solved") if "iv" in col_names else pl.lit(0).alias("solved"),
-            ]
-
-            has_fut = {"forward", "fut_price"} <= col_names
-            if has_fut:
-                exprs.append(
-                    (pl.col("forward") - pl.col("fut_price"))
-                    .filter(pl.col("fut_price").is_not_null() & pl.col("forward").is_not_null())
-                    .median().alias("fb_med")
-                )
-                exprs.append(
-                    (pl.col("fut_price").is_not_null() & pl.col("forward").is_not_null()).sum().alias("fb_n")
-                )
-            else:
-                exprs.append(pl.lit(None).alias("fb_med"))
-                exprs.append(pl.lit(0).alias("fb_n"))
-
-            for c in GREEKS:
-                if c in col_names:
-                    exprs.append(pl.col(c).is_nan().sum().alias(f"nan_{c}"))
-
-            summary_row = lf.select(exprs).collect().row(0, named=True)
-            tot = summary_row["tot"]
-            total_rows = tot
-            solved = summary_row["solved"]
-            fb_med = summary_row["fb_med"]
-            fb_n = summary_row["fb_n"]
-
-            # IV Solved Coverage (threshold >= 85%)
-            if "iv" in col_names and tot > 0:
-                coverage = (solved / tot) * 100.0
-                iv_solved_pct = round(coverage, 2)
-                passed_iv = (coverage >= 85.0)
-                checks.append(ValidationCheckResult(
-                    name="iv_solver_coverage",
-                    passed=passed_iv,
-                    message=f"{r.name}: IV solved coverage: {coverage:.2f}% (minimum threshold >= 85.0%)",
-                    details={"solved_rows": solved, "total_rows": tot, "coverage_pct": coverage}
-                ))
-            else:
-                checks_skipped.append(ValidationSkippedCheck(
-                    name="iv_solver_coverage",
-                    reason="Column 'iv' not present or dataset empty"
-                ))
-
-            # Futures Basis Sanity (abs(med) <= 25)
-            if has_fut and fb_n > 0 and fb_med is not None:
-                med_val = float(fb_med)
-                passed_fb = abs(med_val) <= 25.0
-                checks.append(ValidationCheckResult(
-                    name="futures_basis_sanity",
-                    passed=passed_fb,
-                    message=f"{r.name}: fut_basis median = {med_val:+.2f} pts (target ~ 0, max allowed ±25.0 pts)",
-                    details={"median_basis": med_val, "rows_with_futures": fb_n}
-                ))
-            else:
-                checks_skipped.append(ValidationSkippedCheck(
-                    name="futures_basis_sanity",
-                    reason="No futures price observations found in dataset slice"
-                ))
-
-            # No NaNs in Greeks
-            nan_counts = {c: int(summary_row[f"nan_{c}"]) for c in GREEKS if f"nan_{c}" in summary_row}
-            total_nans = sum(nan_counts.values())
+        # If options are expected or present, run options integrity
+        if has_options:
             checks.append(ValidationCheckResult(
-                name="no_nans_in_greeks",
-                passed=(total_nans == 0),
-                message=f"{r.name}: Total NaNs across Greeks: {total_nans} (unsolved Greeks correctly NULL)",
-                details={"nan_counts": nan_counts}
+                name="options_files_present",
+                passed=True,
+                message=f"Found {len(files_on_disk)} monthly partition files on disk in {r.name}"
             ))
 
-        except Exception as e:
-            checks.append(ValidationCheckResult(
-                name="parquet_read_error",
-                passed=False,
-                message=f"{r.name}: Error inspecting Parquet partitions: {e}"
+            # 4. Parquet Schema & Content Sanity Checks
+            try:
+                lf = pl.scan_parquet(opt_glob, hive_partitioning=True)
+                schema = lf.collect_schema()
+                col_names = set(schema.names())
+
+                # Check 4A: ATM Delta Sanity
+                if {"strike", "forward", "dte", "delta"} <= col_names:
+                    atm = lf.filter(
+                        (pl.col("strike") / pl.col("forward")).is_between(0.99, 1.01)
+                        & (pl.col("dte") > 5)
+                        & pl.col("delta").is_not_null()
+                    )
+                    agg = atm.select([
+                        pl.col("delta").abs().mean().alias("abs_delta"),
+                        pl.col("iv").mean().alias("iv"),
+                        pl.len().alias("n")
+                    ]).collect()
+
+                    n = agg["n"][0]
+                    if n > 0 and agg["abs_delta"][0] is not None:
+                        abs_delta = float(agg["abs_delta"][0])
+                        passed_delta = 0.42 <= abs_delta <= 0.58
+                        checks.append(ValidationCheckResult(
+                            name="atm_delta_sanity",
+                            passed=passed_delta,
+                            message=f"{r.name}: ATM |delta| = {abs_delta:.4f} (target ~ 0.50, valid range 0.42-0.58)",
+                            details={"abs_delta": abs_delta, "atm_rows": n}
+                        ))
+                    else:
+                        checks.append(ValidationCheckResult(
+                            name="atm_delta_sanity",
+                            passed=False,
+                            message=f"{r.name}: No valid ATM observations found to check delta"
+                        ))
+                else:
+                    checks_skipped.append(ValidationSkippedCheck(
+                        name="atm_delta_sanity",
+                        reason="Required columns (strike, forward, dte, delta) not present in schema"
+                    ))
+
+                # Check 4B: Aggregates
+                exprs = [
+                    pl.len().alias("tot"),
+                    pl.col("iv").is_not_null().sum().alias("solved") if "iv" in col_names else pl.lit(0).alias("solved"),
+                ]
+
+                has_fut = {"forward", "fut_price"} <= col_names
+                if has_fut:
+                    exprs.append(
+                        (pl.col("forward") - pl.col("fut_price"))
+                        .filter(pl.col("fut_price").is_not_null() & pl.col("forward").is_not_null())
+                        .median().alias("fb_med")
+                    )
+                    exprs.append(
+                        (pl.col("fut_price").is_not_null() & pl.col("forward").is_not_null()).sum().alias("fb_n")
+                    )
+                else:
+                    exprs.append(pl.lit(None).alias("fb_med"))
+                    exprs.append(pl.lit(0).alias("fb_n"))
+
+                for c in GREEKS:
+                    if c in col_names:
+                        exprs.append(pl.col(c).is_nan().sum().alias(f"nan_{c}"))
+
+                summary_row = lf.select(exprs).collect().row(0, named=True)
+                tot = summary_row["tot"]
+                total_rows = tot
+                solved = summary_row["solved"]
+                fb_med = summary_row["fb_med"]
+                fb_n = summary_row["fb_n"]
+
+                # IV Solved Coverage (threshold >= 85%)
+                if "iv" in col_names and tot > 0:
+                    coverage = (solved / tot) * 100.0
+                    iv_solved_pct = round(coverage, 2)
+                    passed_iv = (coverage >= 85.0)
+                    checks.append(ValidationCheckResult(
+                        name="iv_solver_coverage",
+                        passed=passed_iv,
+                        message=f"{r.name}: IV solved coverage: {coverage:.2f}% (minimum threshold >= 85.0%)",
+                        details={"solved_rows": solved, "total_rows": tot, "coverage_pct": coverage}
+                    ))
+                else:
+                    checks_skipped.append(ValidationSkippedCheck(
+                        name="iv_solver_coverage",
+                        reason="Column 'iv' not present or dataset empty"
+                    ))
+
+                # Futures Basis Sanity (abs(med) <= 25)
+                if has_fut and fb_n > 0 and fb_med is not None:
+                    med_val = float(fb_med)
+                    passed_fb = abs(med_val) <= 25.0
+                    checks.append(ValidationCheckResult(
+                        name="futures_basis_sanity",
+                        passed=passed_fb,
+                        message=f"{r.name}: fut_basis median = {med_val:+.2f} pts (target ~ 0, max allowed ±25.0 pts)",
+                        details={"median_basis": med_val, "rows_with_futures": fb_n}
+                    ))
+                else:
+                    checks_skipped.append(ValidationSkippedCheck(
+                        name="futures_basis_sanity",
+                        reason="No futures price observations found in dataset slice"
+                    ))
+
+                # No NaNs in Greeks
+                nan_counts = {c: int(summary_row[f"nan_{c}"]) for c in GREEKS if f"nan_{c}" in summary_row}
+                total_nans = sum(nan_counts.values())
+                checks.append(ValidationCheckResult(
+                    name="no_nans_in_greeks",
+                    passed=(total_nans == 0),
+                    message=f"{r.name}: Total NaNs across Greeks: {total_nans} (unsolved Greeks correctly NULL)",
+                    details={"nan_counts": nan_counts}
+                ))
+
+            except Exception as e:
+                checks.append(ValidationCheckResult(
+                    name="parquet_read_error",
+                    passed=False,
+                    message=f"{r.name}: Error inspecting Parquet partitions: {e}"
+                ))
+        else:
+            checks_skipped.append(ValidationSkippedCheck(
+                name="options_files_present",
+                reason=f"Options category not present in root '{r.name}' (spot/futures valid)"
             ))
 
         all_passed = (len(corrupt_files) == 0 and all(c.passed for c in checks))
@@ -265,7 +264,7 @@ class DatasetValidator:
 
         child_rep = ChildRootValidationReport(
             root_name=r.name,
-            root_path=r.root_path,
+            location=r.name,  # Sanitized relative folder identifier
             overall_status=overall_status,
             all_passed=all_passed,
             checks=checks,

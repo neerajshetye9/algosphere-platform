@@ -2,6 +2,7 @@ import os
 from abc import ABC, abstractmethod
 from typing import List, Optional, Dict, Tuple, Any, Iterator
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pyarrow.compute as pc
@@ -9,6 +10,8 @@ from pyarrow import fs
 from backend.app.schemas.schemas import Candle
 from backend.app.config import settings
 from backend.app.core.logging import logger
+
+IST_ZONE = ZoneInfo("Asia/Kolkata")
 
 
 class MarketDataStorageProvider(ABC):
@@ -229,8 +232,10 @@ class ParquetDataReader:
         if val is None:
             return None
         if isinstance(val, datetime):
+            # Preserve source exchange wall-clock representation without cross-timezone corruption
+            # Do not interpret UTC timestamps as IST or IST timestamps as UTC
             if val.tzinfo is not None:
-                val = val.astimezone(timezone.utc).replace(tzinfo=None)
+                val = val.replace(tzinfo=None)
             return val.strftime("%Y-%m-%d %H:%M:%S")
         if isinstance(val, str):
             s = val.strip()
@@ -281,15 +286,15 @@ class ParquetDataReader:
                 try:
                     reader = historical_dataset_service.get_spot_reader(target_und)
                     if reader.is_available:
-                        return historical_dataset_service.get_spot_candles(
-                            underlying=target_und,
+                        # Internal research/backtesting: access full historical range without REST caps
+                        return reader.get_candles(
                             start_date=start_date,
                             end_date=end_date,
                             timeframe=timeframe,
-                            limit=limit or 5000
+                            limit=limit
                         )
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug(f"Historical spot fallback failed for {symbol}: {e}")
             raise
 
         # Date filtering pushdown bounds

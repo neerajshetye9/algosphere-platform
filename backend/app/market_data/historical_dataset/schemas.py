@@ -1,9 +1,10 @@
+import re
 from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 class ChildRootSummary(BaseModel):
     name: str
-    path: str
+    location: str  # Sanitized relative identifier or directory name (never absolute server filesystem path)
     months: int
     first_date: Optional[str] = None
     last_date: Optional[str] = None
@@ -31,7 +32,7 @@ class DatasetSummary(BaseModel):
 
 class DatasetAvailabilityResponse(BaseModel):
     configured: bool
-    status: str
+    status: str  # "ready", "empty", "conflict", "unconfigured"
     dataset_root_configured: bool
     underlyings: List[DatasetSummary] = []
     message: Optional[str] = None
@@ -48,9 +49,9 @@ class SpotCandleItem(BaseModel):
     high: float
     low: float
     close: float
-    volume: int = 0
+    volume: float = 0.0
+    open_interest: Optional[float] = None
     is_derived: bool = True
-    is_genuine_ohlc: bool = False
 
 class FuturesBarItem(BaseModel):
     timestamp: str
@@ -62,7 +63,6 @@ class FuturesBarItem(BaseModel):
     close: float
     volume: int
     oi: int
-    fut_basis: Optional[float] = None
 
 class Greeks(BaseModel):
     iv: Optional[float] = None
@@ -79,20 +79,28 @@ class OptionContractBar(BaseModel):
     symbol: str
     expiry: str
     strike: float
-    right: str  # CE or PE
+    right: str
     open: float
     high: float
     low: float
     close: float
     volume: int
     oi: int
-    spot: float
-    forward: float
+    spot: Optional[float] = None
+    forward: Optional[float] = None
     greeks: Greeks
     moneyness: Optional[float] = None
     basis: Optional[float] = None
     fut_basis: Optional[float] = None
     fut_price: Optional[float] = None
+
+    @field_validator("right")
+    @classmethod
+    def validate_right(cls, v: str) -> str:
+        u = v.strip().upper()
+        if u not in ("CE", "PE"):
+            raise ValueError(f"Invalid option right '{v}'. Expected 'CE' or 'PE'.")
+        return u
 
 class OptionChainItem(BaseModel):
     strike: float
@@ -104,8 +112,8 @@ class OptionChainItem(BaseModel):
     close: float
     volume: int
     oi: int
-    spot: float
-    forward: float
+    spot: Optional[float] = None
+    forward: Optional[float] = None
     iv: Optional[float] = None
     delta: Optional[float] = None
     gamma: Optional[float] = None
@@ -113,6 +121,14 @@ class OptionChainItem(BaseModel):
     theta: Optional[float] = None
     dte: Optional[int] = None
     moneyness: Optional[float] = None
+
+    @field_validator("right")
+    @classmethod
+    def validate_right(cls, v: str) -> str:
+        u = v.strip().upper()
+        if u not in ("CE", "PE"):
+            raise ValueError(f"Invalid option right '{v}'. Expected 'CE' or 'PE'.")
+        return u
 
 class OptionChainResponse(BaseModel):
     underlying: str
@@ -124,6 +140,13 @@ class OptionChainResponse(BaseModel):
     forward: Optional[float] = None
     total_strikes: int
     chain: List[OptionChainItem]
+
+    @field_validator("at_time")
+    @classmethod
+    def validate_at_time_format(cls, v: str) -> str:
+        if not re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", v.strip()):
+            raise ValueError(f"Invalid at_time format '{v}'. Expected 'HH:MM' (24-hour).")
+        return v.strip()
 
 class StraddleBar(BaseModel):
     timestamp: str
@@ -159,7 +182,7 @@ class ValidationSkippedCheck(BaseModel):
 
 class ChildRootValidationReport(BaseModel):
     root_name: str
-    root_path: str
+    location: str  # Sanitized relative identifier or directory name (never absolute server filesystem path)
     overall_status: str
     all_passed: bool
     checks: List[ValidationCheckResult]

@@ -2,10 +2,14 @@ import os
 import glob
 from typing import Dict, List, Tuple, Optional, Any, Set
 from datetime import date
-from functools import lru_cache
 from backend.app.market_data.historical_dataset.manifest import ManifestManager
 from backend.app.market_data.historical_dataset.schemas import DatasetSummary, ChildRootSummary
 from backend.app.core.logging import logger
+
+class DatasetConflictError(ValueError):
+    """Raised when overlapping dataset roots define conflicting ownership of partitions."""
+    pass
+
 
 class DatasetRoot:
     def __init__(self, root_path: str, name: Optional[str] = None):
@@ -17,11 +21,14 @@ class DatasetRoot:
     def discover_underlyings(self) -> List[str]:
         found = set()
         for p in glob.glob(os.path.join(self.root_path, "options", "underlying=*")):
-            found.add(os.path.basename(p).split("=", 1)[-1].upper())
+            if os.path.isdir(p):
+                found.add(os.path.basename(p).split("=", 1)[-1].upper())
         for p in glob.glob(os.path.join(self.root_path, "spot", "underlying=*")):
-            found.add(os.path.basename(p).split("=", 1)[-1].upper())
+            if os.path.isdir(p):
+                found.add(os.path.basename(p).split("=", 1)[-1].upper())
         for p in glob.glob(os.path.join(self.root_path, "futures", "underlying=*")):
-            found.add(os.path.basename(p).split("=", 1)[-1].upper())
+            if os.path.isdir(p):
+                found.add(os.path.basename(p).split("=", 1)[-1].upper())
         return sorted(found)
 
     def discover_partitions(self, underlying: str) -> List[Tuple[int, int]]:
@@ -39,7 +46,7 @@ class DatasetRoot:
                 partitions.append((int(year_part), int(month_part)))
             except (IndexError, ValueError):
                 continue
-        res = sorted(partitions)
+        res = sorted(set(partitions))
         self._partitions_cache[u] = res
         return res
 
@@ -80,23 +87,37 @@ class DatasetDiscovery:
     @staticmethod
     def is_valid_dataset_root(path: str) -> bool:
         """
-        A directory is a valid dataset root if it has _manifest.json,
-        or options/spot/futures underlying directories.
+        A directory is a valid dataset root if it has a valid _manifest.json,
+        or contains actual Parquet data files under options, spot, or futures.
+        An empty category directory alone is NOT treated as a valid dataset root.
         """
         if not os.path.isdir(path):
             return False
         if os.path.exists(os.path.join(path, "_manifest.json")):
             return True
-        for cat in ("options", "spot", "futures"):
-            if os.path.isdir(os.path.join(path, cat)):
-                return True
+
+        # Check options for actual parquet partition files
+        opt_pattern = os.path.join(path, "options", "underlying=*", "year=*", "month=*", "part.parquet")
+        if len(glob.glob(opt_pattern)) > 0:
+            return True
+
+        # Check spot for actual spot_1min.parquet
+        spot_pattern = os.path.join(path, "spot", "underlying=*", "spot_1min.parquet")
+        if len(glob.glob(spot_pattern)) > 0:
+            return True
+
+        # Check futures for actual futures_1min_*.parquet
+        fut_pattern = os.path.join(path, "futures", "underlying=*", "futures_1min_*.parquet")
+        if len(glob.glob(fut_pattern)) > 0:
+            return True
+
         return False
 
     def _discover_roots(self):
         """
         Discovers either:
-        1. Single root layout: self.root itself contains options/futures/spot or manifest.
-        2. Parent directory layout: self.root contains subdirectories which are dataset roots.
+        1. Single root layout: self.root itself contains options/futures/spot parquet data or manifest.
+        2. Parent directory layout: self.root contains subdirectories which are valid dataset roots.
         """
         if not os.path.isdir(self.root):
             return
@@ -113,20 +134,26 @@ class DatasetDiscovery:
         except Exception as e:
             logger.warning(f"Error inspecting subdirectories in {self.root}: {e}")
 
-        # Check self.root itself
-        root_has_data = (
-            os.path.exists(os.path.join(self.root, "options"))
-            or os.path.exists(os.path.join(self.root, "spot"))
-            or os.path.exists(os.path.join(self.root, "futures"))
-        )
+        # Check self.root itself for direct data
+        root_has_direct_data = False
+        opt_p = os.path.join(self.root, "options", "underlying=*", "year=*", "month=*", "part.parquet")
+        spot_p = os.path.join(self.root, "spot", "underlying=*", "spot_1min.parquet")
+        fut_p = os.path.join(self.root, "futures", "underlying=*", "futures_1min_*.parquet")
+        if (
+            len(glob.glob(opt_p)) > 0
+            or len(glob.glob(spot_p)) > 0
+            or len(glob.glob(fut_p)) > 0
+            or os.path.exists(os.path.join(self.root, "_manifest.json"))
+        ):
+            root_has_direct_data = True
 
-        if found_sub_roots and not root_has_data:
+        if found_sub_roots and not root_has_direct_data:
             # Pure parent-directory layout containing child roots
             self.discovered_roots = found_sub_roots
-        elif found_sub_roots and root_has_data:
-            # Root itself and subdirectories both qualify
+        elif found_sub_roots and root_has_direct_data:
+            # Hybrid: parent root itself and subdirectories both qualify
             self.discovered_roots = [DatasetRoot(self.root, name=os.path.basename(self.root))] + found_sub_roots
-        elif self.is_valid_dataset_root(self.root):
+        elif root_has_direct_data:
             # Legacy single-root layout
             self.discovered_roots = [DatasetRoot(self.root, name=os.path.basename(self.root))]
         else:
@@ -173,22 +200,44 @@ class DatasetDiscovery:
         for r in self.get_roots_for_underlying(u):
             for p in r.discover_partitions(u):
                 if p in seen:
-                    conflicts.append(f"Partition {p} present in both '{seen[p]}' and '{r.name}'")
+                    conflicts.append(f"Partition ({p[0]}, {p[1]:02d}) present in both '{seen[p]}' and '{r.name}'")
                 else:
                     seen[p] = r.name
         return conflicts
 
-    def get_root_for_year(self, underlying: str, year: int) -> Optional[DatasetRoot]:
-        """Finds the root that contains partitions for the specified year."""
+    def get_root_for_year(self, underlying: str, year: int, month: Optional[int] = None) -> Optional[DatasetRoot]:
+        """
+        Finds the root that contains partitions for the specified year (and optional month).
+        Raises DatasetConflictError if multiple roots claim ownership of the requested partition.
+        """
         u = underlying.upper()
+        matching_roots = []
         for r in self.get_roots_for_underlying(u):
-            if year in r.get_years(u):
-                return r
-        # Fallback: check if root has any files for that year
+            parts = r.discover_partitions(u)
+            if month is not None:
+                if (year, month) in parts:
+                    matching_roots.append(r)
+            else:
+                if year in r.get_years(u):
+                    matching_roots.append(r)
+
+        if len(matching_roots) > 1:
+            if month is not None:
+                roots_str = ", ".join(r.name for r in matching_roots)
+                raise DatasetConflictError(
+                    f"Ambiguous partition: ({year}, {month:02d}) for '{u}' exists in multiple roots: {roots_str}. "
+                    f"Conflicting roots must be resolved before querying."
+                )
+            return matching_roots[0]
+
+        if matching_roots:
+            return matching_roots[0]
+
+        # Fallback by year in root directory name
         for r in self.get_roots_for_underlying(u):
             if str(year) in r.name:
                 return r
-        # Default to first root if any
+
         roots = self.get_roots_for_underlying(u)
         return roots[0] if roots else None
 
@@ -228,20 +277,37 @@ class DatasetDiscovery:
         return matched if matched else roots
 
     def get_missing_partitions(self, underlying: str) -> List[Tuple[int, int]]:
-        """Returns missing partitions across all discovered manifests."""
+        """
+        Returns missing partitions across child roots.
+        A partition missing from one child root is NOT hidden merely because
+        the same partition exists in another child root.
+        """
         u = underlying.upper()
-        present = set(self.discover_partitions(u))
-        missing = []
-        checked_keys = set()
+        missing = set()
+
         for r in self.get_roots_for_underlying(u):
             if not r.manifest.is_present:
                 continue
+
+            r_present = set(r.discover_partitions(u))
+            r_years = r.get_years(u)
+
             for p in r.manifest.data.get("partitions", []):
                 if p.get("underlying", "").upper() == u:
-                    k = (int(p["year"]), int(p["month"]))
-                    if k not in present and k not in checked_keys:
-                        missing.append(k)
-                        checked_keys.add(k)
+                    year = int(p.get("year", 0))
+                    month = int(p.get("month", 0))
+                    k = (year, month)
+
+                    # If this root defines or is responsible for this year, check if present on disk
+                    if (not r_years) or (year in r_years) or (str(year) in r.name):
+                        if k not in r_present:
+                            missing.add(k)
+                    else:
+                        # Global catalog entry: if no root has it, it is missing from catalog
+                        all_present = set(self.discover_partitions(u))
+                        if k not in all_present:
+                            missing.add(k)
+
         return sorted(missing)
 
     def get_summary(self, underlying: str) -> DatasetSummary:
@@ -258,9 +324,10 @@ class DatasetDiscovery:
 
         child_summaries: List[ChildRootSummary] = []
         all_recs = []
-        months_in_full = None
-        full_set_first = None
-        full_set_last = None
+        expected_unique_partitions: Set[Tuple[int, int]] = set()
+        declared_first_dates = []
+        declared_last_dates = []
+        declared_months = []
 
         for r in roots:
             r_parts = r.discover_partitions(u)
@@ -271,10 +338,25 @@ class DatasetDiscovery:
             r_first = min((rec["first_date"] for rec in recs), default=None) if recs else None
             r_last = max((rec["last_date"] for rec in recs), default=None) if recs else None
 
+            # Collect partition catalog expectation from manifest
+            if r.manifest.is_present:
+                for p in r.manifest.data.get("partitions", []):
+                    if p.get("underlying", "").upper() == u:
+                        expected_unique_partitions.add((int(p["year"]), int(p["month"])))
+
+                meta = r.manifest.get_underlying_metadata(u)
+                if meta:
+                    if "first_date" in meta and meta["first_date"]:
+                        declared_first_dates.append(meta["first_date"])
+                    if "last_date" in meta and meta["last_date"]:
+                        declared_last_dates.append(meta["last_date"])
+                    if "months" in meta and isinstance(meta["months"], int):
+                        declared_months.append(meta["months"])
+
             child_summaries.append(
                 ChildRootSummary(
                     name=r.name,
-                    path=r.root_path,
+                    location=r.name,  # Relative directory identifier, privacy-hardened against absolute server paths
                     months=len(r_parts),
                     first_date=r_first,
                     last_date=r_last,
@@ -284,16 +366,21 @@ class DatasetDiscovery:
                 )
             )
 
-            # Metadata from manifest
-            meta = r.manifest.get_underlying_metadata(u)
-            if meta:
-                months_in_full = meta.get("months")
-                full_set_first = meta.get("first_date")
-                full_set_last = meta.get("last_date")
-
         rows_here = sum(rec["rows"] for rec in all_recs) if all_recs else None
         first_date = min((rec["first_date"] for rec in all_recs), default=None) if all_recs else None
         last_date = max((rec["last_date"] for rec in all_recs), default=None) if all_recs else None
+
+        # Determine full set metadata across all manifests
+        full_set_first = min(declared_first_dates) if declared_first_dates else None
+        full_set_last = max(declared_last_dates) if declared_last_dates else None
+
+        if expected_unique_partitions:
+            months_in_full = len(expected_unique_partitions)
+        elif declared_months:
+            months_in_full = max(declared_months)
+        else:
+            months_in_full = None
+
         complete = (len(parts_here) == months_in_full) if months_in_full else False
 
         summary = DatasetSummary(

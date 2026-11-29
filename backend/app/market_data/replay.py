@@ -1,23 +1,12 @@
 import asyncio
-from typing import Dict, List, Optional, Callable
-from datetime import datetime
-from backend.app.schemas.schemas import Candle, MarketQuote
-from backend.app.market_data.parquet_reader import ParquetDataReader
-from backend.app.core.logging import logger
-
-import asyncio
+import inspect
 from typing import Dict, List, Optional, Callable, Any
 from datetime import datetime
 from backend.app.schemas.schemas import Candle, MarketQuote
 from backend.app.market_data.parquet_reader import ParquetDataReader
 from backend.app.core.logging import logger
 
-import asyncio
-from typing import Dict, List, Optional, Callable, Any
-from datetime import datetime
-from backend.app.schemas.schemas import Candle, MarketQuote
-from backend.app.market_data.parquet_reader import ParquetDataReader
-from backend.app.core.logging import logger
+MAX_REPLAY_CANDLES = 50000
 
 class ReplaySession:
     def __init__(self, session_id: str, owner_id: Optional[str] = None, user_id: Optional[str] = None):
@@ -40,11 +29,20 @@ class ReplaySession:
     def load_dataset(self, symbol: str, start_date: Optional[str] = None, timeframe: str = "1m"):
         self.current_symbol = symbol
         self.timeframe = timeframe
-        self.candles = ParquetDataReader.load_candles(
+        raw = ParquetDataReader.load_candles(
             symbol=symbol,
             start_date=start_date,
             timeframe=timeframe
         )
+        if len(raw) > MAX_REPLAY_CANDLES:
+            logger.warning(
+                f"Replay dataset for {symbol} ({len(raw)} candles) capped to latest {MAX_REPLAY_CANDLES} "
+                f"to prevent unbounded memory growth in real-time replay session {self.session_id}."
+            )
+            self.candles = raw[-MAX_REPLAY_CANDLES:]
+        else:
+            self.candles = raw
+
         self.current_index = 0
         logger.info(f"Loaded {len(self.candles)} replay candles for {symbol} ({timeframe}) in session {self.session_id}")
 
@@ -106,13 +104,14 @@ class ReplaySession:
     async def _replay_loop(self):
         while self.is_running and self.current_index < len(self.candles):
             if self.is_paused:
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.2)
                 continue
 
             candle = self.candles[self.current_index]
-            prev_close = self.candles[self.current_index - 1].close if self.current_index > 0 else candle.open
-            change = round(candle.close - prev_close, 2)
-            change_pct = round((change / prev_close) * 100.0, 2) if prev_close else 0.0
+            prev_candle = self.candles[self.current_index - 1] if self.current_index > 0 else candle
+
+            change = round(candle.close - prev_candle.close, 2)
+            change_pct = round((change / prev_candle.close) * 100.0, 2) if prev_candle.close else 0.0
 
             quote = MarketQuote(
                 symbol=self.current_symbol,
@@ -132,7 +131,7 @@ class ReplaySession:
             # Broadcast to session subscribers
             for sub in list(self.subscribers):
                 try:
-                    if asyncio.iscoroutinefunction(sub):
+                    if inspect.iscoroutinefunction(sub):
                         await sub(quote)
                     else:
                         sub(quote)
@@ -169,7 +168,7 @@ class MarketReplayManager:
         async def forward_quote(quote: MarketQuote):
             for g_sub in list(self.global_subscribers):
                 try:
-                    if asyncio.iscoroutinefunction(g_sub):
+                    if inspect.iscoroutinefunction(g_sub):
                         await g_sub(quote)
                     else:
                         g_sub(quote)
@@ -187,7 +186,6 @@ class MarketReplayManager:
             raise PermissionError(f"User '{owner_id}' is not authorized to access session '{session_id}'")
         return sess
 
-    # Properties delegating to default session for backward compatibility
     @property
     def is_running(self) -> bool:
         if "default" in self.sessions:

@@ -96,7 +96,53 @@ The adapter adheres to strict mathematical conventions:
 
 ---
 
-## 4. Spot Data Representation (Case B vs Genuine OHLC)
+## 4. Conflict Detection, Data Integrity & Duplicate Policy
+
+AlgoSphere enforces rigorous data integrity constraints across both single-root and multi-root configurations:
+
+### A. Root Partition Conflict Detection
+During parent directory discovery (`HistoricalDatasetDiscovery.discover_roots`), AlgoSphere inspects all discovered child roots for partition collisions:
+- If two or more child roots claim the same yearly partition for the same underlying asset, AlgoSphere flags a partition conflict and raises `DatasetConflictError`.
+- In service availability checks (`/market-data/availability`), the platform reports status `"conflict"` rather than failing or silently choosing an arbitrary directory.
+- Child roots are only accepted if each directory contains valid category structures with actual Parquet data files.
+
+### B. Duplicate Timestamp & Data Conflict Policy
+- **Spot Points & Derived Candles:**
+  Identical duplicate records (matching timestamp and matching spot price) are idempotently deduplicated. However, if conflicting spot prices appear for the exact same minute timestamp, AlgoSphere immediately raises `SpotDataConflictError` to prevent financial corruption.
+- **Futures Records:**
+  Conflicting OHLCV or open interest records at the exact same minute and expiry raise `FuturesDataConflictError`. Distinct files sharing similar base names are tracked by resolved filesystem paths to avoid silent omission.
+
+---
+
+## 5. Streaming Iterator Architecture & Memory Safety
+
+To support continuous multi-year backtesting across hundreds of millions of rows (e.g. 201+ million rows across 2024–2026) on memory-constrained systems, AlgoSphere avoids eager in-memory table collection (`read_table()`):
+
+1. **PyArrow Row-Group & Partition Streaming:**
+   - `SpotDataReader.iter_points()` and `iter_candles()` stream Parquet row groups sequentially using `pyarrow.parquet.ParquetFile.iter_batches()`.
+   - `FuturesDataReader.iter_futures()` processes individual partition files in chronological batches.
+   - `OptionsDataReader.iter_contract_bars()` streams monthly partition files one by one.
+2. **Deterministic Bounded Memory:**
+   - Memory usage remains strictly $O(\text{batch\_size})$ rather than $O(\text{dataset\_size})$.
+   - Resampling state maintains running session boundaries per calendar day without buffering multi-month spans in RAM.
+
+---
+
+## 6. Public REST Constraints vs Internal Research / Backtesting Separation
+
+To ensure API availability and protect server resources while granting research models unrestricted data access, AlgoSphere strictly decouples public REST queries from internal quantitative workflows:
+
+| Dimension | Public REST Endpoints (`/api/v1/market-data/*`) | Internal Backtesting & Research (`ParquetDataReader`, `load_candles`) |
+| :--- | :--- | :--- |
+| **Max Record Limit** | Capped at **5,000 candles/points** (`le=5000`) | **Unrestricted** (`limit=None`) |
+| **Date Range Window** | Hard limit of **180 days** per request | **Full multi-year span** (2024–2026 continuous) |
+| **Authentication** | Mandatory JWT Bearer Token (`/auth/login`) | Internal service layer / Worker execution |
+| **Path Privacy** | Server filesystem paths strictly redacted (`location`) | Direct filesystem I/O |
+| **Intended Usage** | Interactive UI charts, option chain viewers, terminal inspection | Chronological strategy simulation, portfolio backtests, batch research |
+
+---
+
+## 7. Spot Data Representation (Case B vs Genuine OHLC)
 
 In quantitative datasets, spot index feeds fail into two distinct categories:
 - **Case A (Genuine OHLC):** Exchange provides separate trade-level Open, High, Low, and Close prints for each bar.
@@ -114,7 +160,7 @@ The NIFTY 2026 historical spot feed is **Case B**. AlgoSphere models this transp
 
 ---
 
-## 5. Environment Configuration & Setup
+## 8. Environment Configuration & Setup
 
 ### Environment Variable
 
@@ -132,7 +178,7 @@ HISTORICAL_DATA_ROOT=/home/neerajshetye/TY/AWS/Dataset/nifty-1min-2026
 
 ---
 
-## 6. Verification & Provenance
+## 9. Verification & Provenance
 
 ### A. Original Dataset Verifier
 The upstream dataset ships with its native verifier script. From within the extracted dataset directory:
@@ -160,10 +206,11 @@ AlgoSphere provides an integrated CLI tool implementing full parity with the ups
 - **IV Solver Coverage:** Validates that solved IV coverage exceeds the documented $\ge 85.0\%$ threshold.
 - **Futures Basis:** Checks $|\text{fut\_basis median}| \le 25.0$ pts only where matching futures data is available. If unavailable, reported as `checks_skipped: not_applicable`.
 - **NaN Elimination:** Asserts zero NaNs across all Greek columns (`iv`, `delta`, `gamma`, `vega`, `theta`).
+- **DoS Protection:** Quick validation skips SHA-256 calculation and explicitly records it in `checks_skipped`. Full SHA-256 calculation on the REST endpoint is restricted to platform administrators or executed via the CLI.
 
 ---
 
-## 7. Authenticated REST API Reference
+## 10. Authenticated REST API Reference
 
 All endpoints are mounted under `/api/v1/market-data` and require a valid Bearer token (`Authorization: Bearer <TOKEN>`).
 
@@ -201,7 +248,7 @@ All endpoints are mounted under `/api/v1/market-data` and require a valid Bearer
 
 ---
 
-## 8. Architectural Boundaries
+## 11. Architectural Boundaries
 
 - **Historical Data vs. Replay vs. Live:**
   - Historical data endpoints provide analytical REST queries into stored Parquet archives.
@@ -213,6 +260,6 @@ All endpoints are mounted under `/api/v1/market-data` and require a valid Bearer
 
 ---
 
-## 9. Terms of Use & Licensing Notice
+## 12. Terms of Use & Licensing Notice
 
-The dataset is governed by `TERMS.md` and provided strictly for educational and non-commercial algorithmic trading research. AlgoSphere does not redistribute, mirror, or expose the underlying Parquet files publicly. All API endpoints require authenticated user sessions.
+The dataset is governed by `TERMS.md` and provided strictly for educational and non-commercial algorithmic trading research. AlgoSphere does not redistribute, mirror, or expose the underlying Parquet files publicly. All API endpoints require authenticated user sessions. Server filesystem paths are strictly redacted (`location`) to preserve infrastructure privacy.

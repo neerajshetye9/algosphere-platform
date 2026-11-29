@@ -3,10 +3,17 @@ import glob
 from typing import List, Optional, Tuple, Union, Iterator
 from datetime import datetime, date
 import polars as pl
+import pyarrow.parquet as pq
 from backend.app.market_data.historical_dataset.schemas import FuturesBarItem
 from backend.app.market_data.historical_dataset.discovery import DatasetDiscovery, DatasetRoot
+from backend.app.core.logging import logger
 
 FUTURES_COLUMNS = ["ts", "symbol", "expiry", "open", "high", "low", "close", "volume", "oi"]
+
+class FuturesDataConflictError(ValueError):
+    """Raised when conflicting futures observations exist for the same contract at the exact same timestamp."""
+    pass
+
 
 class HistoricalFuturesReader:
     def __init__(
@@ -27,21 +34,28 @@ class HistoricalFuturesReader:
         self.fut_glob = os.path.join(self.fut_dir, "futures_1min_*.parquet")
 
     def _get_futures_files(self) -> List[str]:
-        """Resolves existing futures parquet files across discovered roots, deduplicating by basename."""
-        seen_basenames = set()
+        """
+        Resolves existing futures parquet files across discovered roots using resolved real paths.
+        Distinct files sharing a basename are NOT discarded.
+        """
+        seen_realpaths = set()
         files = []
         matching_roots = self.discovery.get_roots_for_underlying(self.underlying)
         for r in matching_roots:
             pattern = r.get_futures_glob(self.underlying)
             for f in sorted(glob.glob(pattern)):
-                bname = os.path.basename(f)
-                if bname not in seen_basenames:
-                    seen_basenames.add(bname)
+                rp = os.path.realpath(f)
+                if rp not in seen_realpaths:
+                    seen_realpaths.add(rp)
                     files.append(f)
 
-        # Fallback to direct directory glob if no roots found via discovery
+        # Fallback to direct directory glob
         if not files:
-            files = sorted(glob.glob(self.fut_glob))
+            for f in sorted(glob.glob(self.fut_glob)):
+                rp = os.path.realpath(f)
+                if rp not in seen_realpaths:
+                    seen_realpaths.add(rp)
+                    files.append(f)
         return files
 
     @property
@@ -97,13 +111,30 @@ class HistoricalFuturesReader:
         if df.is_empty():
             return []
 
-        # Deduplicate across files
-        df = df.unique(subset=["ts", "expiry", "symbol"], keep="last").sort(["ts", "expiry"])
+        # Detect conflicts across roots on (symbol, expiry, ts)
+        dups = df.filter(pl.col("ts").is_duplicated())
+        if not dups.is_empty():
+            conflicts = (
+                dups.group_by(["ts", "expiry", "symbol"])
+                .agg(pl.col("close").n_unique().alias("unique_closes"), pl.col("close").alias("closes"))
+                .filter(pl.col("unique_closes") > 1)
+            )
+            if not conflicts.is_empty():
+                first_c = conflicts.row(0, named=True)
+                raise FuturesDataConflictError(
+                    f"Conflicting futures price observations for contract {first_c['symbol']} "
+                    f"expiring {first_c['expiry']} at {first_c['ts']}: closes {first_c['closes']}."
+                )
+
+        # Deduplicate identical records deterministically
+        df = df.unique(subset=["ts", "expiry", "symbol"], keep="first").sort(["ts", "expiry"])
 
         if offset > 0 and limit:
             df = df.slice(offset, limit)
         elif limit and limit > 0:
             df = df.head(limit)
+        elif offset > 0:
+            df = df.slice(offset)
 
         items: List[FuturesBarItem] = []
         for row in df.iter_rows(named=True):
@@ -134,8 +165,77 @@ class HistoricalFuturesReader:
         end_date: Optional[str] = None,
         batch_size: int = 5000
     ) -> Iterator[List[FuturesBarItem]]:
-        """Streaming batch generator for futures bars."""
-        items = self.load_futures(expiry=expiry, start_date=start_date, end_date=end_date, limit=None, offset=0)
-        total = len(items)
-        for i in range(0, total, batch_size):
-            yield items[i:i + batch_size]
+        """
+        Bounded streaming batch iterator for futures bars.
+        Streams partition by partition / row-group by row-group without full table collection.
+        """
+        if batch_size < 1 or batch_size > 100000:
+            raise ValueError(f"Invalid batch_size {batch_size}. Expected 1..100,000.")
+
+        files = self._get_futures_files()
+        if not files:
+            return
+
+        s_d = datetime.strptime(start_date[:10], "%Y-%m-%d").date() if start_date else None
+        e_d = datetime.strptime(end_date[:10], "%Y-%m-%d").date() if end_date else None
+
+        seen_keys = set()
+        current_batch: List[FuturesBarItem] = []
+
+        for f in files:
+            pf = pq.ParquetFile(f)
+            for rg_idx in range(pf.num_row_groups):
+                tbl = pf.read_row_group(rg_idx, columns=FUTURES_COLUMNS)
+                ts_col = tbl.column("ts")
+                sym_col = tbl.column("symbol")
+                exp_col = tbl.column("expiry")
+                o_col = tbl.column("open")
+                h_col = tbl.column("high")
+                l_col = tbl.column("low")
+                c_col = tbl.column("close")
+                v_col = tbl.column("volume")
+                oi_col = tbl.column("oi")
+
+                for i in range(tbl.num_rows):
+                    raw_ts = ts_col[i].as_py()
+                    if raw_ts is None:
+                        continue
+
+                    row_date = raw_ts.date() if hasattr(raw_ts, "date") else None
+                    if s_d and row_date and row_date < s_d:
+                        continue
+                    if e_d and row_date and row_date > e_d:
+                        continue
+
+                    raw_exp = exp_col[i].as_py()
+                    if expiry is not None and raw_exp != expiry:
+                        continue
+
+                    sym_val = str(sym_col[i].as_py())
+                    exp_str = raw_exp.isoformat() if hasattr(raw_exp, "isoformat") else str(raw_exp)
+                    ts_str = raw_ts.isoformat() if hasattr(raw_ts, "isoformat") else str(raw_ts)
+
+                    dedup_key = (ts_str, sym_val, exp_str)
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+
+                    item = FuturesBarItem(
+                        timestamp=ts_str,
+                        symbol=sym_val,
+                        expiry=exp_str,
+                        open=round(float(o_col[i].as_py()), 2),
+                        high=round(float(h_col[i].as_py()), 2),
+                        low=round(float(l_col[i].as_py()), 2),
+                        close=round(float(c_col[i].as_py()), 2),
+                        volume=int(v_col[i].as_py() or 0),
+                        oi=int(oi_col[i].as_py() or 0)
+                    )
+                    current_batch.append(item)
+
+                    if len(current_batch) >= batch_size:
+                        yield current_batch
+                        current_batch = []
+
+        if current_batch:
+            yield current_batch

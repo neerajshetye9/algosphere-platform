@@ -3,7 +3,7 @@ import json
 import tempfile
 import shutil
 import hashlib
-from datetime import datetime, date, timezone
+from datetime import datetime, date, timezone, timedelta
 from zoneinfo import ZoneInfo
 import pytest
 import pyarrow as pa
@@ -1022,4 +1022,381 @@ def test_single_root_backward_compatibility(multi_year_synthetic_dataset):
     report = validator.validate_underlying("NIFTY")
     assert report.all_passed is True
     assert report.discovered_roots_count == 1
+
+
+def test_spot_duplicate_identical_and_conflicting():
+    tmp = tempfile.mkdtemp(prefix="spot_dup_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        spot_dir = os.path.join(tmp, "spot", "underlying=NIFTY")
+        os.makedirs(spot_dir, exist_ok=True)
+
+        # 1. Identical duplicates
+        dt = datetime(2026, 1, 15, 9, 15, tzinfo=ist)
+        tbl_identical = pa.Table.from_arrays(
+            [pa.array([dt, dt], type=pa.timestamp("us", tz="Asia/Kolkata")), pa.array([24000.0, 24000.0], type=pa.float32())],
+            names=["ts", "spot"]
+        )
+        pq.write_table(tbl_identical, os.path.join(spot_dir, "spot_1min.parquet"))
+
+        reader = HistoricalSpotReader(tmp, "NIFTY")
+        df = reader.load_df()
+        assert len(df) == 1
+        assert float(df["spot"][0]) == 24000.0
+
+        # 2. Conflicting prices at the same timestamp
+        tbl_conflict = pa.Table.from_arrays(
+            [pa.array([dt, dt], type=pa.timestamp("us", tz="Asia/Kolkata")), pa.array([24000.0, 24500.0], type=pa.float32())],
+            names=["ts", "spot"]
+        )
+        pq.write_table(tbl_conflict, os.path.join(spot_dir, "spot_1min.parquet"))
+        from backend.app.market_data.historical_dataset.spot_reader import SpotDataConflictError
+        with pytest.raises(SpotDataConflictError):
+            reader.load_df()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_futures_distinct_files_sharing_basename():
+    tmp = tempfile.mkdtemp(prefix="fut_dup_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        root_a = os.path.join(tmp, "root_a")
+        root_b = os.path.join(tmp, "root_b")
+        os.makedirs(os.path.join(root_a, "futures", "underlying=NIFTY"), exist_ok=True)
+        os.makedirs(os.path.join(root_b, "futures", "underlying=NIFTY"), exist_ok=True)
+
+        # Two distinct files with identical filename "futures_1min_2024.parquet" in different roots
+        dt_a = datetime(2024, 1, 15, 9, 15, tzinfo=ist)
+        dt_b = datetime(2024, 1, 16, 9, 15, tzinfo=ist)
+        exp = date(2024, 1, 25)
+
+        def make_fut_tbl(dt_val):
+            return pa.Table.from_arrays(
+                [
+                    pa.array([dt_val], type=pa.timestamp("us", tz="Asia/Kolkata")),
+                    pa.array(["NIFTY24JANFUT"], type=pa.string()),
+                    pa.array([exp], type=pa.date32()),
+                    pa.array([24000.0], type=pa.float32()),
+                    pa.array([24010.0], type=pa.float32()),
+                    pa.array([23990.0], type=pa.float32()),
+                    pa.array([24005.0], type=pa.float32()),
+                    pa.array([100], type=pa.int32()),
+                    pa.array([1000], type=pa.int32()),
+                ],
+                names=["ts", "symbol", "expiry", "open", "high", "low", "close", "volume", "oi"]
+            )
+
+        pq.write_table(make_fut_tbl(dt_a), os.path.join(root_a, "futures", "underlying=NIFTY", "futures_1min_2024.parquet"))
+        pq.write_table(make_fut_tbl(dt_b), os.path.join(root_b, "futures", "underlying=NIFTY", "futures_1min_2024.parquet"))
+
+        disc = DatasetDiscovery(tmp)
+        reader = HistoricalFuturesReader(disc, "NIFTY")
+        bars = reader.load_futures(limit=None)
+        # Both distinct files must be loaded, giving 2 bars
+        assert len(bars) == 2
+        timestamps = [b.timestamp[:10] for b in bars]
+        assert "2024-01-15" in timestamps
+        assert "2024-01-16" in timestamps
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_missing_options_category_with_valid_spot():
+    tmp = tempfile.mkdtemp(prefix="spot_only_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        spot_dir = os.path.join(tmp, "spot", "underlying=NIFTY")
+        os.makedirs(spot_dir, exist_ok=True)
+        spot_file = os.path.join(spot_dir, "spot_1min.parquet")
+        spot_tbl = pa.Table.from_arrays(
+            [pa.array([datetime(2026, 1, 15, 9, 15, tzinfo=ist)], type=pa.timestamp("us", tz="Asia/Kolkata")), pa.array([24000.0], type=pa.float32())],
+            names=["ts", "spot"]
+        )
+        pq.write_table(spot_tbl, spot_file)
+
+        m = {
+            "name": "SPOT_ONLY",
+            "underlyings": {"NIFTY": {"months": 0}},
+            "partitions": [],
+            "files": [
+                {"path": "spot/underlying=NIFTY/spot_1min.parquet", "bytes": os.path.getsize(spot_file)}
+            ]
+        }
+        with open(os.path.join(tmp, "_manifest.json"), "w") as f:
+            json.dump(m, f)
+
+        val = DatasetValidator(tmp)
+        report = val.validate_underlying("NIFTY")
+        # Spot is present, options is not expected/present -> passes with options skipped
+        assert report.all_passed is True
+        assert report.overall_status == "valid"
+        assert any(s.name == "options_files_present" for s in report.checks_skipped)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_missing_partition_reported_across_child_roots():
+    tmp = tempfile.mkdtemp(prefix="missing_part_test_")
+    try:
+        root_a = os.path.join(tmp, "root_a")
+        root_b = os.path.join(tmp, "root_b")
+        os.makedirs(root_a, exist_ok=True)
+        os.makedirs(root_b, exist_ok=True)
+
+        # Root A manifest expects (2024, 1) and (2024, 2), but (2024, 2) is missing from Root A
+        m_a = {
+            "name": "ROOT_A",
+            "underlyings": {"NIFTY": {"months": 2}},
+            "partitions": [
+                {"underlying": "NIFTY", "year": 2024, "month": 1, "path": "options/underlying=NIFTY/year=2024/month=01/part.parquet"},
+                {"underlying": "NIFTY", "year": 2024, "month": 2, "path": "options/underlying=NIFTY/year=2024/month=02/part.parquet"},
+            ]
+        }
+        with open(os.path.join(root_a, "_manifest.json"), "w") as f:
+            json.dump(m_a, f)
+        # Create only month 1 in Root A
+        os.makedirs(os.path.join(root_a, "options", "underlying=NIFTY", "year=2024", "month=01"), exist_ok=True)
+        with open(os.path.join(root_a, "options", "underlying=NIFTY", "year=2024", "month=01", "part.parquet"), "wb") as f:
+            f.write(b"PAR1")
+
+        # Root B has (2025, 1)
+        m_b = {
+            "name": "ROOT_B",
+            "underlyings": {"NIFTY": {"months": 1}},
+            "partitions": [
+                {"underlying": "NIFTY", "year": 2025, "month": 1, "path": "options/underlying=NIFTY/year=2025/month=01/part.parquet"}
+            ]
+        }
+        with open(os.path.join(root_b, "_manifest.json"), "w") as f:
+            json.dump(m_b, f)
+        os.makedirs(os.path.join(root_b, "options", "underlying=NIFTY", "year=2025", "month=01"), exist_ok=True)
+        with open(os.path.join(root_b, "options", "underlying=NIFTY", "year=2025", "month=01", "part.parquet"), "wb") as f:
+            f.write(b"PAR1")
+
+        disc = DatasetDiscovery(tmp)
+        missing = disc.get_missing_partitions("NIFTY")
+        assert (2024, 2) in missing
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_conflicting_partitions_detected_and_raised():
+    tmp = tempfile.mkdtemp(prefix="conflict_test_")
+    try:
+        root_a = os.path.join(tmp, "root_a")
+        root_b = os.path.join(tmp, "root_b")
+        os.makedirs(os.path.join(root_a, "options", "underlying=NIFTY", "year=2024", "month=01"), exist_ok=True)
+        os.makedirs(os.path.join(root_b, "options", "underlying=NIFTY", "year=2024", "month=01"), exist_ok=True)
+
+        with open(os.path.join(root_a, "options", "underlying=NIFTY", "year=2024", "month=01", "part.parquet"), "wb") as f:
+            f.write(b"PAR1")
+        with open(os.path.join(root_b, "options", "underlying=NIFTY", "year=2024", "month=01", "part.parquet"), "wb") as f:
+            f.write(b"PAR1")
+
+        disc = DatasetDiscovery(tmp)
+        conflicts = disc.detect_conflicts("NIFTY")
+        assert len(conflicts) == 1
+        assert "(2024, 01)" in conflicts[0]
+
+        from backend.app.market_data.historical_dataset.discovery import DatasetConflictError
+        with pytest.raises(DatasetConflictError):
+            disc.get_root_for_year("NIFTY", 2024, month=1)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_manifest_path_traversal_rejection():
+    tmp = tempfile.mkdtemp(prefix="traversal_test_")
+    try:
+        m = {
+            "name": "EVIL",
+            "underlyings": {"NIFTY": {"months": 1}},
+            "partitions": [
+                {"underlying": "NIFTY", "year": 2024, "month": 1, "path": "../../../etc/passwd"}
+            ],
+            "files": [
+                {"path": "../../../etc/passwd", "bytes": 100}
+            ]
+        }
+        with open(os.path.join(tmp, "_manifest.json"), "w") as f:
+            json.dump(m, f)
+
+        val = ManifestManager(tmp)
+        is_valid, errors = val.validate_structure()
+        assert is_valid is False
+        assert any("unsafe or escaping" in err for err in errors)
+
+        res = val.verify_file("../../../etc/passwd")
+        assert res["status"] == "path_traversal"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_unauthenticated_access_to_licensed_data_rejected(synthetic_dataset):
+    historical_dataset_service.set_root_override(synthetic_dataset)
+
+    # Calling unauthenticated /market/candles for NIFTY must return 401
+    resp = client.get("/api/v1/market/candles?symbol=NIFTY")
+    assert resp.status_code == 401
+    assert "Authentication required" in resp.json()["detail"]
+
+    # Calling unauthenticated /market/quotes for NIFTY does not return licensed quotes
+    resp_quotes = client.get("/api/v1/market/quotes?symbols=NIFTY")
+    assert resp_quotes.status_code == 200
+    assert len(resp_quotes.json()) == 0
+
+    historical_dataset_service.set_root_override(None)
+
+
+def test_backtest_internal_research_queries_exceeding_180_days(multi_year_synthetic_dataset):
+    historical_dataset_service.set_root_override(multi_year_synthetic_dataset)
+
+    # ParquetDataReader internal research query for backtesting spans 2024-12-30 to 2026-01-02 (368 days)
+    # Must NOT fail with 180-day window restriction and must NOT be capped at 5000
+    candles = ParquetDataReader.load_candles(
+        symbol="NIFTY",
+        start_date="2024-12-30",
+        end_date="2026-01-02",
+        timeframe="1m",
+        limit=None
+    )
+    assert len(candles) == 8  # All 8 candles returned across years
+    assert candles[0].timestamp.startswith("2024-12-30")
+    assert candles[-1].timestamp.startswith("2026-01-02")
+
+    historical_dataset_service.set_root_override(None)
+
+
+def test_api_rest_date_window_still_enforced_180_days(synthetic_dataset):
+    historical_dataset_service.set_root_override(synthetic_dataset)
+    # Public REST endpoint still protects server with 180-day bound
+    token = create_access_token({"sub": "test_user_id"})
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = client.get("/api/v1/market-data/spot?underlying=NIFTY&start_date=2024-01-01&end_date=2025-01-01", headers=headers)
+    assert resp.status_code == 400
+    assert "exceeds the maximum allowed window of 180 days" in resp.json()["detail"]
+    historical_dataset_service.set_root_override(None)
+
+
+def test_api_malformed_inputs_rejected(synthetic_dataset):
+    historical_dataset_service.set_root_override(synthetic_dataset)
+    token = create_access_token({"sub": "test_user_id"})
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Invalid strike
+    r1 = client.get("/api/v1/market-data/options/contract?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&strike=-500&right=CE", headers=headers)
+    assert r1.status_code in (400, 422)
+
+    # Invalid right
+    r2 = client.get("/api/v1/market-data/options/contract?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&strike=24000&right=INVALID", headers=headers)
+    assert r2.status_code in (400, 422)
+
+    # Invalid at_time
+    r3 = client.get("/api/v1/market-data/options/chain?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&at_time=99:99", headers=headers)
+    assert r3.status_code in (400, 422)
+
+    historical_dataset_service.set_root_override(None)
+
+
+def test_privacy_absolute_filesystem_path_not_exposed(multi_year_synthetic_dataset):
+    historical_dataset_service.set_root_override(multi_year_synthetic_dataset)
+    token = create_access_token({"sub": "test_user_id"})
+    headers = {"Authorization": f"Bearer {token}"}
+
+    resp = client.get("/api/v1/market-data/availability", headers=headers)
+    assert resp.status_code == 200
+    data = resp.json()
+    underlyings = data["underlyings"]
+    assert len(underlyings) > 0
+    child_roots = underlyings[0]["child_roots"]
+    for cr in child_roots:
+        assert not cr["location"].startswith("/")
+        assert not cr["location"].startswith("\\")
+
+    historical_dataset_service.set_root_override(None)
+
+
+def test_bounded_memory_iterator_is_genuinely_lazy(monkeypatch):
+    """
+    Verifies that calling iter_points yields the first batch without reading
+    subsequent Parquet files in the multi-root dataset.
+    """
+    tmp = tempfile.mkdtemp(prefix="lazy_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        root_2024 = os.path.join(tmp, "nifty_2024")
+        root_2025 = os.path.join(tmp, "nifty_2025")
+        os.makedirs(os.path.join(root_2024, "spot", "underlying=NIFTY"), exist_ok=True)
+        os.makedirs(os.path.join(root_2025, "spot", "underlying=NIFTY"), exist_ok=True)
+
+        d1 = datetime(2024, 6, 1, 9, 15, tzinfo=ist)
+        d2 = datetime(2024, 6, 1, 9, 16, tzinfo=ist)
+        d3 = datetime(2025, 6, 1, 9, 15, tzinfo=ist)
+
+        t1 = pa.Table.from_arrays([pa.array([d1, d2], type=pa.timestamp("us", tz="Asia/Kolkata")), pa.array([20000.0, 20005.0], type=pa.float32())], names=["ts", "spot"])
+        t2 = pa.Table.from_arrays([pa.array([d3], type=pa.timestamp("us", tz="Asia/Kolkata")), pa.array([22000.0], type=pa.float32())], names=["ts", "spot"])
+
+        f1_path = os.path.join(root_2024, "spot", "underlying=NIFTY", "spot_1min.parquet")
+        f2_path = os.path.join(root_2025, "spot", "underlying=NIFTY", "spot_1min.parquet")
+        pq.write_table(t1, f1_path)
+        pq.write_table(t2, f2_path)
+
+        disc = DatasetDiscovery(tmp)
+        reader = HistoricalSpotReader(disc, "NIFTY")
+
+        # Track which files are opened by ParquetFile
+        opened_files = []
+        original_init = pq.ParquetFile.__init__
+
+        def tracking_init(self, source, *args, **kwargs):
+            opened_files.append(str(source))
+            return original_init(self, source, *args, **kwargs)
+
+        monkeypatch.setattr(pq.ParquetFile, "__init__", tracking_init)
+
+        iterator = reader.iter_points(batch_size=2)
+        assert len(opened_files) == 0  # No files opened upon iterator creation
+
+        first_batch = next(iterator)
+        assert len(first_batch) == 2
+        assert first_batch[0].spot == 20000.0
+        # Only the 2024 file should have been opened to satisfy the first batch
+        assert len(opened_files) == 1
+        assert "nifty_2024" in opened_files[0]
+        assert not any("nifty_2025" in f for f in opened_files)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_backtest_with_over_5000_candles():
+    """
+    Proves that internal research queries for backtesting return more than 5,000 candles
+    without silent truncation.
+    """
+    tmp = tempfile.mkdtemp(prefix="large_spot_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        spot_dir = os.path.join(tmp, "spot", "underlying=NIFTY")
+        os.makedirs(spot_dir, exist_ok=True)
+
+        n = 6000
+        start_dt = datetime(2026, 1, 1, 9, 15, tzinfo=ist)
+        timestamps = [start_dt + timedelta(minutes=i) for i in range(n)]
+        prices = [24000.0 + (i % 100) * 0.5 for i in range(n)]
+
+        tbl = pa.Table.from_arrays(
+            [pa.array(timestamps, type=pa.timestamp("us", tz="Asia/Kolkata")), pa.array(prices, type=pa.float32())],
+            names=["ts", "spot"]
+        )
+        pq.write_table(tbl, os.path.join(spot_dir, "spot_1min.parquet"))
+
+        historical_dataset_service.set_root_override(tmp)
+        candles = ParquetDataReader.load_candles("NIFTY", limit=None)
+        assert len(candles) == 6000
+        assert candles[0].timestamp.startswith("2026-01-01")
+        assert len(candles) > 5000
+        historical_dataset_service.set_root_override(None)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 

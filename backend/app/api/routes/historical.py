@@ -1,8 +1,8 @@
+import re
 from typing import List, Optional
 from fastapi import APIRouter, Depends, Query, HTTPException, status
-from backend.app.models.entities import User
 from backend.app.dependencies import get_current_user
-from backend.app.schemas.schemas import Candle
+from backend.app.models.entities import User
 from backend.app.market_data.historical_dataset.service import historical_dataset_service
 from backend.app.market_data.historical_dataset.schemas import (
     DatasetAvailabilityResponse,
@@ -15,19 +15,32 @@ from backend.app.market_data.historical_dataset.schemas import (
     StraddleBar,
     ExpiryDepthItem
 )
+from backend.app.schemas.schemas import Candle
 
 router = APIRouter(prefix="/market-data", tags=["Historical Market Data"])
+
+UNDERLYING_REGEX = r"^[A-Za-z0-9_]{1,20}$"
+DATE_REGEX = r"^\d{4}-\d{2}-\d{2}$"
+TIME_REGEX = r"^([01]\d|2[0-3]):([0-5]\d)$"
+RIGHT_REGEX = r"^(CE|PE|ce|pe)$"
 
 def _ensure_dataset_configured():
     if not historical_dataset_service.is_configured():
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Historical market dataset is not configured on this server. Set HISTORICAL_DATA_ROOT."
+            status_code=503,
+            detail="Historical market dataset is not configured on this AlgoSphere instance. "
+                   "Set HISTORICAL_DATA_ROOT in server environment to enable historical analysis."
         )
+
+def _sanitize_error(e: Exception) -> str:
+    msg = str(e)
+    # Redact local filesystem paths
+    msg = re.sub(r"(/[\w.-]+)+", "<path>", msg)
+    return msg
 
 @router.get("/availability", response_model=DatasetAvailabilityResponse)
 def get_dataset_availability(current_user: User = Depends(get_current_user)):
-    """Returns the configuration status and discovered dataset summaries."""
+    """Returns dataset configuration status, discovered underlyings, and storage coverage."""
     return historical_dataset_service.get_availability()
 
 @router.get("/datasets", response_model=List[DatasetSummary])
@@ -39,26 +52,33 @@ def get_datasets(current_user: User = Depends(get_current_user)):
 
 @router.get("/validate", response_model=DatasetValidationReport)
 def validate_dataset(
-    underlying: str = Query("NIFTY", description="Underlying name, e.g. NIFTY"),
+    underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying name, e.g. NIFTY"),
     check_checksums: bool = Query(False, description="Run SHA256 verification against manifest"),
     current_user: User = Depends(get_current_user)
 ):
     """Executes data sanity and provenance validation on the specified underlying."""
     _ensure_dataset_configured()
+
+    if check_checksums and not getattr(current_user, "is_superuser", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Full SHA-256 checksum verification across large historical archives is restricted to the administrative CLI (scripts/validate_historical_dataset.py) to prevent resource exhaustion."
+        )
+
     try:
         return historical_dataset_service.validate_dataset(underlying=underlying, check_checksums=check_checksums)
     except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=_sanitize_error(e))
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=_sanitize_error(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Validation failed: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Validation failed: {_sanitize_error(e)}")
 
 @router.get("/spot/points", response_model=List[SpotPointItem])
 def get_spot_points(
-    underlying: str = Query("NIFTY", description="Underlying name (e.g. NIFTY)"),
-    start_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
-    end_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
+    underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying name (e.g. NIFTY)"),
+    start_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="End date (YYYY-MM-DD)"),
     limit: int = Query(500, ge=1, le=5000, description="Max points to return"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
     current_user: User = Depends(get_current_user)
@@ -80,27 +100,26 @@ def get_spot_points(
             raise HTTPException(status_code=404, detail=f"No spot points found for {underlying} in the specified date range.")
         return points
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=_sanitize_error(e))
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_sanitize_error(e))
 
 @router.get("/spot", response_model=List[Candle])
 def get_spot_candles(
-    underlying: str = Query("NIFTY", description="Underlying name (e.g. NIFTY)"),
+    underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying name (e.g. NIFTY)"),
     timeframe: str = Query("1m", description="Candle timeframe: 1m, 5m, 15m, 30m, 1h, 1d"),
-    start_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
-    end_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
+    start_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="End date (YYYY-MM-DD)"),
     limit: int = Query(500, ge=1, le=5000, description="Max candles to return"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
     current_user: User = Depends(get_current_user)
 ):
     """
     Retrieves chronological spot candles with session-anchored resampling.
-    Note: The historical spot dataset provides index-level observations rather than tick-level trade OHLC.
-    1-minute bars represent flat synthetic OHLC (open=high=low=close=spot, is_derived=True) for charting
-    compatibility. Higher timeframes are resampled across the time window.
+    1-minute bars represent flat synthetic OHLC (open=high=low=close=spot, is_derived=True).
+    Higher timeframes are session-anchored (09:15 IST).
     """
     _ensure_dataset_configured()
     try:
@@ -116,18 +135,18 @@ def get_spot_candles(
             raise HTTPException(status_code=404, detail=f"No spot data found for {underlying} in the specified date range.")
         return candles
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=_sanitize_error(e))
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_sanitize_error(e))
 
 @router.get("/futures", response_model=List[FuturesBarItem])
 def get_futures(
-    underlying: str = Query("NIFTY", description="Underlying symbol"),
-    expiry: Optional[str] = Query(None, description="Futures expiry date (YYYY-MM-DD)"),
-    start_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
-    end_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
+    underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying symbol"),
+    expiry: Optional[str] = Query(None, pattern=DATE_REGEX, description="Futures expiry date (YYYY-MM-DD)"),
+    start_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="End date (YYYY-MM-DD)"),
     limit: int = Query(500, ge=1, le=5000, description="Max bars to return"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
     current_user: User = Depends(get_current_user)
@@ -147,15 +166,15 @@ def get_futures(
             raise HTTPException(status_code=404, detail=f"No futures bars found for {underlying}.")
         return bars
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=_sanitize_error(e))
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_sanitize_error(e))
 
 @router.get("/options/expiries", response_model=List[str])
 def get_option_expiries(
-    underlying: str = Query("NIFTY", description="Underlying symbol"),
+    underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying symbol"),
     monthly_only: bool = Query(False, description="Filter for monthly expiries only"),
     current_user: User = Depends(get_current_user)
 ):
@@ -169,13 +188,13 @@ def get_option_expiries(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_sanitize_error(e))
 
 @router.get("/options/strikes", response_model=List[float])
 def get_option_strikes(
-    underlying: str = Query("NIFTY", description="Underlying symbol"),
-    date: str = Query(..., description="Trading date (YYYY-MM-DD)"),
-    expiry: Optional[str] = Query(None, description="Expiry date (YYYY-MM-DD)"),
+    underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying symbol"),
+    date: str = Query(..., pattern=DATE_REGEX, description="Trading date (YYYY-MM-DD)"),
+    expiry: Optional[str] = Query(None, pattern=DATE_REGEX, description="Expiry date (YYYY-MM-DD)"),
     current_user: User = Depends(get_current_user)
 ):
     """Lists available option strikes for a given trading date and optional expiry."""
@@ -188,14 +207,14 @@ def get_option_strikes(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_sanitize_error(e))
 
 @router.get("/options/chain", response_model=OptionChainResponse)
 def get_option_chain(
-    underlying: str = Query("NIFTY", description="Underlying symbol"),
-    date: str = Query(..., description="Trading date (YYYY-MM-DD)"),
-    expiry: str = Query(..., description="Contract expiry (YYYY-MM-DD)"),
-    at_time: str = Query("15:10", description="Time of day (HH:MM)"),
+    underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying symbol"),
+    date: str = Query(..., pattern=DATE_REGEX, description="Trading date (YYYY-MM-DD)"),
+    expiry: str = Query(..., pattern=DATE_REGEX, description="Contract expiry (YYYY-MM-DD)"),
+    at_time: str = Query("15:10", pattern=TIME_REGEX, description="Time of day (HH:MM)"),
     current_user: User = Depends(get_current_user)
 ):
     """Retrieves the full option chain at a specific minute with ATM selection based on parity forward."""
@@ -213,15 +232,15 @@ def get_option_chain(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_sanitize_error(e))
 
 @router.get("/options/contract", response_model=List[OptionContractBar])
 def get_option_contract(
-    underlying: str = Query("NIFTY", description="Underlying symbol"),
-    date: str = Query(..., description="Trading date (YYYY-MM-DD)"),
-    expiry: str = Query(..., description="Contract expiry (YYYY-MM-DD)"),
-    strike: float = Query(..., description="Strike price"),
-    right: str = Query("CE", description="Right: CE or PE"),
+    underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying symbol"),
+    date: str = Query(..., pattern=DATE_REGEX, description="Trading date (YYYY-MM-DD)"),
+    expiry: str = Query(..., pattern=DATE_REGEX, description="Contract expiry (YYYY-MM-DD)"),
+    strike: float = Query(..., gt=0.0, description="Strike price"),
+    right: str = Query("CE", pattern=RIGHT_REGEX, description="Right: CE or PE"),
     limit: int = Query(500, ge=1, le=5000, description="Max bars to return"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
     current_user: User = Depends(get_current_user)
@@ -244,14 +263,14 @@ def get_option_contract(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_sanitize_error(e))
 
 @router.get("/options/straddle", response_model=List[StraddleBar])
 def get_option_straddle(
-    underlying: str = Query("NIFTY", description="Underlying symbol"),
-    date: str = Query(..., description="Trading date (YYYY-MM-DD)"),
-    expiry: str = Query(..., description="Contract expiry (YYYY-MM-DD)"),
-    strike: Optional[float] = Query(None, description="Strike price (defaults to ATM if omitted)"),
+    underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying symbol"),
+    date: str = Query(..., pattern=DATE_REGEX, description="Trading date (YYYY-MM-DD)"),
+    expiry: str = Query(..., pattern=DATE_REGEX, description="Contract expiry (YYYY-MM-DD)"),
+    strike: Optional[float] = Query(None, gt=0.0, description="Strike price (defaults to ATM if omitted)"),
     limit: int = Query(500, ge=1, le=5000, description="Max bars to return"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
     current_user: User = Depends(get_current_user)
@@ -273,12 +292,12 @@ def get_option_straddle(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_sanitize_error(e))
 
 @router.get("/options/expiry-depth", response_model=List[ExpiryDepthItem])
 def get_expiry_depth(
-    underlying: str = Query("NIFTY", description="Underlying symbol"),
-    date: str = Query(..., description="Trading date (YYYY-MM-DD)"),
+    underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying symbol"),
+    date: str = Query(..., pattern=DATE_REGEX, description="Trading date (YYYY-MM-DD)"),
     current_user: User = Depends(get_current_user)
 ):
     """Analyzes market depth across all listed expiries for a trading date."""
@@ -291,4 +310,4 @@ def get_expiry_depth(
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=_sanitize_error(e))
