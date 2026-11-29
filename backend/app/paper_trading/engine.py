@@ -377,172 +377,178 @@ class PaperTradingEngine:
         filled_orders: List[Order] = []
 
         for o_candidate in pending_orders:
-            # Atomically lock and refresh the order row to prevent concurrent double-fills
             try:
-                order = db.query(Order).filter(
-                    Order.id == o_candidate.id,
-                    Order.status == "PENDING"
-                ).with_for_update().first()
-            except OperationalError:
-                order = db.query(Order).filter(
-                    Order.id == o_candidate.id,
-                    Order.status == "PENDING"
-                ).first()
-
-            if not order:
-                # Order was already processed, filled, or cancelled by a concurrent transaction
-                continue
-
-            order_user_id = order.user_id
-            side = order.side.upper()
-            order_type = order.order_type.upper()
-            quantity = order.quantity
-
-            should_fill = False
-            nominal_exec_price = current_market_price
-
-            if order_type == "LIMIT":
-                limit_p = order.limit_price or 0.0
-                if side == "BUY":
-                    candidate_p = cost_model.calculate_execution_price(current_market_price, "BUY")
-                    if candidate_p <= limit_p:
-                        should_fill = True
-                        nominal_exec_price = current_market_price
-                else:  # SELL
-                    candidate_p = cost_model.calculate_execution_price(current_market_price, "SELL")
-                    if candidate_p >= limit_p:
-                        should_fill = True
-                        nominal_exec_price = current_market_price
-
-            elif order_type == "STOP_LOSS":
-                stop_p = order.stop_price or 0.0
-                if side == "BUY":
-                    if current_market_price >= stop_p:
-                        should_fill = True
-                        nominal_exec_price = max(current_market_price, stop_p)
-                else:  # SELL
-                    if current_market_price <= stop_p:
-                        should_fill = True
-                        nominal_exec_price = min(current_market_price, stop_p)
-
-            if not should_fill:
-                continue
-
-            portfolio = cls.get_or_create_portfolio(db, order_user_id, lock=True)
-            pos_query = db.query(Position).filter(
-                Position.user_id == order_user_id,
-                Position.symbol == sym_clean
-            )
-            try:
-                pos = pos_query.with_for_update().first()
-            except OperationalError:
-                pos = pos_query.first()
-
-            fill_price = cost_model.calculate_execution_price(nominal_exec_price, side)
-            charges = cost_model.calculate_charges(quantity, fill_price)
-
-            d_fill = to_decimal(fill_price)
-            d_qty = to_decimal(quantity)
-            d_charges = to_decimal(charges)
-            d_turnover = d_fill * d_qty
-
-            if side == "BUY":
-                d_total_req = d_turnover + d_charges
-                f_total_req = round_cur(d_total_req)
-
-                if portfolio.available_cash < f_total_req:
-                    logger.warning(f"Pending order {order.id} rejected due to insufficient funds at execution")
-                    order.status = "REJECTED"
-                    db.commit()
+                # Atomically lock and refresh the order row to prevent concurrent double-fills
+                try:
+                    order = db.query(Order).filter(
+                        Order.id == o_candidate.id,
+                        Order.status == "PENDING"
+                    ).with_for_update().first()
+                except OperationalError:
+                    order = db.query(Order).filter(
+                        Order.id == o_candidate.id,
+                        Order.status == "PENDING"
+                    ).first()
+    
+                if not order:
+                    # Order was already processed, filled, or cancelled by a concurrent transaction
                     continue
-
-                portfolio.available_cash = round_cur(to_decimal(portfolio.available_cash) - d_total_req)
-                acquisition_cost = d_turnover + d_charges
-                portfolio.invested_amount = round_cur(to_decimal(portfolio.invested_amount) + acquisition_cost)
-
-                if not pos:
-                    pos = Position(
-                        user_id=order_user_id,
-                        symbol=sym_clean,
-                        quantity=quantity,
-                        average_buy_price=round_cur(acquisition_cost / d_qty),
-                        current_price=fill_price,
-                        unrealized_pnl=0.0
-                    )
-                    db.add(pos)
-                else:
-                    old_total_cost = to_decimal(pos.quantity) * to_decimal(pos.average_buy_price)
-                    new_total_cost = old_total_cost + acquisition_cost
-                    new_qty = pos.quantity + quantity
-                    pos.quantity = new_qty
-                    pos.average_buy_price = round_cur(new_total_cost / to_decimal(new_qty))
-                    pos.current_price = fill_price
-                    pos.unrealized_pnl = round_cur((to_decimal(fill_price) - to_decimal(pos.average_buy_price)) * to_decimal(new_qty))
-
-                realized_pnl = 0.0
-
-            else:  # SELL
-                current_holdings = pos.quantity if pos else 0
-                if current_holdings < quantity:
-                    logger.warning(f"Pending order {order.id} rejected due to insufficient position inventory")
-                    order.status = "REJECTED"
-                    db.commit()
+    
+                order_user_id = order.user_id
+                side = order.side.upper()
+                order_type = order.order_type.upper()
+                quantity = order.quantity
+    
+                should_fill = False
+                nominal_exec_price = current_market_price
+    
+                if order_type == "LIMIT":
+                    limit_p = order.limit_price or 0.0
+                    if side == "BUY":
+                        candidate_p = cost_model.calculate_execution_price(current_market_price, "BUY")
+                        if candidate_p <= limit_p:
+                            should_fill = True
+                            nominal_exec_price = current_market_price
+                    else:  # SELL
+                        candidate_p = cost_model.calculate_execution_price(current_market_price, "SELL")
+                        if candidate_p >= limit_p:
+                            should_fill = True
+                            nominal_exec_price = current_market_price
+    
+                elif order_type == "STOP_LOSS":
+                    stop_p = order.stop_price or 0.0
+                    if side == "BUY":
+                        if current_market_price >= stop_p:
+                            should_fill = True
+                            nominal_exec_price = max(current_market_price, stop_p)
+                    else:  # SELL
+                        if current_market_price <= stop_p:
+                            should_fill = True
+                            nominal_exec_price = min(current_market_price, stop_p)
+    
+                if not should_fill:
                     continue
+    
+                portfolio = cls.get_or_create_portfolio(db, order_user_id, lock=True)
+                pos_query = db.query(Position).filter(
+                    Position.user_id == order_user_id,
+                    Position.symbol == sym_clean
+                )
+                try:
+                    pos = pos_query.with_for_update().first()
+                except OperationalError:
+                    pos = pos_query.first()
+    
+                fill_price = cost_model.calculate_execution_price(nominal_exec_price, side)
+                charges = cost_model.calculate_charges(quantity, fill_price)
+    
+                d_fill = to_decimal(fill_price)
+                d_qty = to_decimal(quantity)
+                d_charges = to_decimal(charges)
+                d_turnover = d_fill * d_qty
+    
+                if side == "BUY":
+                    d_total_req = d_turnover + d_charges
+                    f_total_req = round_cur(d_total_req)
+    
+                    if portfolio.available_cash < f_total_req:
+                        logger.warning(f"Pending order {order.id} rejected due to insufficient funds at execution")
+                        order.status = "REJECTED"
+                        db.commit()
+                        continue
+    
+                    portfolio.available_cash = round_cur(to_decimal(portfolio.available_cash) - d_total_req)
+                    acquisition_cost = d_turnover + d_charges
+                    portfolio.invested_amount = round_cur(to_decimal(portfolio.invested_amount) + acquisition_cost)
+    
+                    if not pos:
+                        pos = Position(
+                            user_id=order_user_id,
+                            symbol=sym_clean,
+                            quantity=quantity,
+                            average_buy_price=round_cur(acquisition_cost / d_qty),
+                            current_price=fill_price,
+                            unrealized_pnl=0.0
+                        )
+                        db.add(pos)
+                    else:
+                        old_total_cost = to_decimal(pos.quantity) * to_decimal(pos.average_buy_price)
+                        new_total_cost = old_total_cost + acquisition_cost
+                        new_qty = pos.quantity + quantity
+                        pos.quantity = new_qty
+                        pos.average_buy_price = round_cur(new_total_cost / to_decimal(new_qty))
+                        pos.current_price = fill_price
+                        pos.unrealized_pnl = round_cur((to_decimal(fill_price) - to_decimal(pos.average_buy_price)) * to_decimal(new_qty))
+    
+                    realized_pnl = 0.0
+    
+                else:  # SELL
+                    current_holdings = pos.quantity if pos else 0
+                    if current_holdings < quantity:
+                        logger.warning(f"Pending order {order.id} rejected due to insufficient position inventory")
+                        order.status = "REJECTED"
+                        db.commit()
+                        continue
+    
+                    net_revenue = d_turnover - d_charges
+                    f_net_revenue = round_cur(net_revenue)
+                    portfolio.available_cash = round_cur(to_decimal(portfolio.available_cash) + net_revenue)
+    
+                    cost_basis = to_decimal(pos.average_buy_price) * d_qty
+                    portfolio.invested_amount = round_cur(max(Decimal(0), to_decimal(portfolio.invested_amount) - cost_basis))
+    
+                    realized_trade_pnl = net_revenue - cost_basis
+                    realized_pnl = round_cur(realized_trade_pnl)
+                    portfolio.realized_pnl = round_cur(to_decimal(portfolio.realized_pnl) + realized_trade_pnl)
+    
+                    pos.quantity -= quantity
+                    if pos.quantity == 0:
+                        pos.unrealized_pnl = 0.0
+                    else:
+                        pos.current_price = fill_price
+                        pos.unrealized_pnl = round_cur((to_decimal(fill_price) - to_decimal(pos.average_buy_price)) * to_decimal(pos.quantity))
+    
+                order.status = "FILLED"
+                order.filled_quantity = quantity
+                order.average_price = fill_price
+                order.charges = charges
+    
+                trade = Trade(
+                    user_id=order_user_id,
+                    order_id=order.id,
+                    symbol=sym_clean,
+                    side=side,
+                    quantity=quantity,
+                    price=fill_price,
+                    charges=charges,
+                    realized_pnl=realized_pnl
+                )
+                db.add(trade)
+    
+                audit = AuditLog(
+                    user_id=order_user_id,
+                    action=f"SIMULATED_PENDING_FILLED_{side}_{order_type}",
+                    details={
+                        "order_id": order.id,
+                        "symbol": sym_clean,
+                        "quantity": quantity,
+                        "fill_price": fill_price,
+                        "charges": charges,
+                        "realized_pnl": realized_pnl,
+                        "tick_source": source,
+                        "tick_timestamp": timestamp or datetime.now(timezone.utc).isoformat()
+                    }
+                )
+                db.add(audit)
+                db.commit()
+                db.refresh(order)
+                filled_orders.append(order)
+                logger.info(f"[PAPER TRADING] Pending order {order.id} triggered via {source} and FILLED @ ₹{fill_price:.2f}")
 
-                net_revenue = d_turnover - d_charges
-                f_net_revenue = round_cur(net_revenue)
-                portfolio.available_cash = round_cur(to_decimal(portfolio.available_cash) + net_revenue)
-
-                cost_basis = to_decimal(pos.average_buy_price) * d_qty
-                portfolio.invested_amount = round_cur(max(Decimal(0), to_decimal(portfolio.invested_amount) - cost_basis))
-
-                realized_trade_pnl = net_revenue - cost_basis
-                realized_pnl = round_cur(realized_trade_pnl)
-                portfolio.realized_pnl = round_cur(to_decimal(portfolio.realized_pnl) + realized_trade_pnl)
-
-                pos.quantity -= quantity
-                if pos.quantity == 0:
-                    pos.unrealized_pnl = 0.0
-                else:
-                    pos.current_price = fill_price
-                    pos.unrealized_pnl = round_cur((to_decimal(fill_price) - to_decimal(pos.average_buy_price)) * to_decimal(pos.quantity))
-
-            order.status = "FILLED"
-            order.filled_quantity = quantity
-            order.average_price = fill_price
-            order.charges = charges
-
-            trade = Trade(
-                user_id=order_user_id,
-                order_id=order.id,
-                symbol=sym_clean,
-                side=side,
-                quantity=quantity,
-                price=fill_price,
-                charges=charges,
-                realized_pnl=realized_pnl
-            )
-            db.add(trade)
-
-            audit = AuditLog(
-                user_id=order_user_id,
-                action=f"SIMULATED_PENDING_FILLED_{side}_{order_type}",
-                details={
-                    "order_id": order.id,
-                    "symbol": sym_clean,
-                    "quantity": quantity,
-                    "fill_price": fill_price,
-                    "charges": charges,
-                    "realized_pnl": realized_pnl,
-                    "tick_source": source,
-                    "tick_timestamp": timestamp or datetime.now(timezone.utc).isoformat()
-                }
-            )
-            db.add(audit)
-            db.commit()
-            db.refresh(order)
-            filled_orders.append(order)
-            logger.info(f"[PAPER TRADING] Pending order {order.id} triggered via {source} and FILLED @ ₹{fill_price:.2f}")
+            except Exception as e:
+                db.rollback()
+                logger.error(f"[PAPER TRADING] Error executing pending order {o_candidate.id}, transaction rolled back: {e}")
+                continue
 
         return filled_orders
 
