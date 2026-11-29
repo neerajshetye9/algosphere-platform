@@ -47,6 +47,17 @@ def cancel_order(
     order = PaperTradingEngine.cancel_order(db=db, user_id=current_user.id, order_id=order_id)
     return OrderResponse.model_validate(order)
 
+@router.post("/orders/process-ticks", response_model=List[OrderResponse])
+def process_ticks(
+    symbol: str,
+    price: float,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    filled = PaperTradingEngine.process_market_tick(db, symbol=symbol, current_market_price=price)
+    user_filled = [o for o in filled if o.user_id == current_user.id]
+    return [OrderResponse.model_validate(o) for o in user_filled]
+
 @router.get("/trades", response_model=List[TradeResponse])
 def get_trades(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     trades = db.query(Trade).filter(Trade.user_id == current_user.id).order_by(Trade.executed_at.desc()).all()

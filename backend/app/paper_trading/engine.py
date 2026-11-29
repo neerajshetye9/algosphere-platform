@@ -48,6 +48,33 @@ class PaperTradingEngine:
         return portfolio
 
     @classmethod
+    def get_pending_reservations(cls, db: Session, user_id: str, symbol: Optional[str] = None) -> Tuple[Decimal, int]:
+        """
+        Calculates total reserved funds (for BUYs) and reserved share quantity (for SELLs)
+        currently committed in active PENDING orders.
+        """
+        cost_model = CostModel(slippage_pct=0.05, brokerage_per_trade=20.0)
+        pending_orders = db.query(Order).filter(
+            Order.user_id == user_id,
+            Order.status == "PENDING"
+        ).all()
+
+        reserved_cash = Decimal(0)
+        reserved_sell_qty = 0
+
+        for o in pending_orders:
+            if o.side == "BUY":
+                est_p = o.limit_price or o.stop_price or 0.0
+                charges = cost_model.calculate_charges(o.quantity, est_p)
+                est_total = (to_decimal(est_p) * to_decimal(o.quantity)) + to_decimal(charges)
+                reserved_cash += est_total
+            elif o.side == "SELL":
+                if symbol and o.symbol.upper() == symbol.upper():
+                    reserved_sell_qty += o.quantity
+
+        return reserved_cash, reserved_sell_qty
+
+    @classmethod
     def execute_simulated_order(
         cls,
         db: Session,
@@ -56,16 +83,8 @@ class PaperTradingEngine:
         current_market_price: float
     ) -> Order:
         """
-        Executes or registers a simulated order with strict order type semantics:
-        - MARKET: fills immediately at current market price +/- slippage.
-        - LIMIT:
-            BUY fills only if executable price <= limit_price.
-            SELL fills only if executable price >= limit_price.
-            Otherwise retained as PENDING with reserved virtual capital / position check.
-        - STOP_LOSS:
-            BUY stop triggers if market_price >= stop_price (handles gap-up conservatively).
-            SELL stop triggers if market_price <= stop_price (handles gap-down conservatively).
-            Otherwise retained as PENDING.
+        Executes or registers a simulated order with strict reservation accounting
+        and order type semantics (MARKET, LIMIT, STOP_LOSS).
         """
         portfolio = cls.get_or_create_portfolio(db, user_id, lock=True)
         cost_model = CostModel(slippage_pct=0.05, brokerage_per_trade=20.0)
@@ -83,6 +102,7 @@ class PaperTradingEngine:
         side = order_in.side.upper()
         order_type = order_in.order_type.upper()
         quantity = order_in.quantity
+        sym_clean = order_in.symbol.upper()
 
         if quantity <= 0:
             raise InvalidOrderException("Order quantity must be at least 1")
@@ -90,19 +110,26 @@ class PaperTradingEngine:
         # Position tracking
         pos_query = db.query(Position).filter(
             Position.user_id == user_id,
-            Position.symbol == order_in.symbol.upper()
+            Position.symbol == sym_clean
         )
         try:
             pos = pos_query.with_for_update().first()
         except OperationalError:
             pos = pos_query.first()
 
-        # Validate SELL orders have sufficient inventory
+        # Calculate current pending reservations
+        pending_cash, pending_sell_qty = cls.get_pending_reservations(db, user_id, symbol=sym_clean)
+        available_cash_dec = to_decimal(portfolio.available_cash)
+        available_buying_power = max(Decimal(0), available_cash_dec - pending_cash)
+
+        # Validate SELL orders have sufficient inventory accounting for pending reservations
         if side == "SELL":
             current_qty = pos.quantity if pos else 0
-            if current_qty < quantity:
+            free_sell_qty = max(0, current_qty - pending_sell_qty)
+            if free_sell_qty < quantity:
                 raise InvalidOrderException(
-                    f"Insufficient position to sell {quantity} shares of {order_in.symbol}. Current holding: {current_qty}"
+                    f"Insufficient available shares to sell. Total holding: {current_qty}, "
+                    f"reserved in pending orders: {pending_sell_qty}, requested: {quantity}"
                 )
 
         # Check execution condition based on order type
@@ -147,18 +174,21 @@ class PaperTradingEngine:
         else:
             raise InvalidOrderException(f"Unsupported order type: {order_type}")
 
-        # If conditions not yet met, record order as PENDING
+        # If conditions not yet met, register as PENDING with reservation validation
         if not should_fill:
-            # Validate capital reservation for BUY orders
             if side == "BUY":
                 est_price = order_in.limit_price if order_in.limit_price else (order_in.stop_price or current_market_price)
-                est_cost = (est_price * quantity) + cost_model.calculate_charges(quantity, est_price)
-                if portfolio.available_cash < est_cost:
-                    raise InsufficientFundsException(required=est_cost, available=portfolio.available_cash)
+                est_charges = cost_model.calculate_charges(quantity, est_price)
+                est_cost = (to_decimal(est_price) * to_decimal(quantity)) + to_decimal(est_charges)
+                if available_buying_power < est_cost:
+                    raise InsufficientFundsException(
+                        required=round_cur(est_cost),
+                        available=round_cur(available_buying_power)
+                    )
 
             order = Order(
                 user_id=user_id,
-                symbol=order_in.symbol.upper(),
+                symbol=sym_clean,
                 side=side,
                 order_type=order_type,
                 quantity=quantity,
@@ -189,8 +219,8 @@ class PaperTradingEngine:
             d_total_req = d_turnover + d_charges
             f_total_req = round_cur(d_total_req)
 
-            if portfolio.available_cash < f_total_req:
-                raise InsufficientFundsException(required=f_total_req, available=portfolio.available_cash)
+            if available_buying_power < d_total_req:
+                raise InsufficientFundsException(required=f_total_req, available=round_cur(available_buying_power))
 
             portfolio.available_cash = round_cur(to_decimal(portfolio.available_cash) - d_total_req)
             
@@ -201,7 +231,7 @@ class PaperTradingEngine:
             if not pos:
                 pos = Position(
                     user_id=user_id,
-                    symbol=order_in.symbol.upper(),
+                    symbol=sym_clean,
                     quantity=quantity,
                     average_buy_price=round_cur(acquisition_cost / d_qty),
                     current_price=fill_price,
@@ -242,7 +272,7 @@ class PaperTradingEngine:
 
         order = Order(
             user_id=user_id,
-            symbol=order_in.symbol.upper(),
+            symbol=sym_clean,
             side=side,
             order_type=order_type,
             quantity=quantity,
@@ -260,7 +290,7 @@ class PaperTradingEngine:
         trade = Trade(
             user_id=user_id,
             order_id=order.id,
-            symbol=order_in.symbol.upper(),
+            symbol=sym_clean,
             side=side,
             quantity=quantity,
             price=fill_price,
@@ -274,7 +304,7 @@ class PaperTradingEngine:
             action=f"SIMULATED_ORDER_{side}_{order_type}",
             details={
                 "order_id": order.id,
-                "symbol": order_in.symbol.upper(),
+                "symbol": sym_clean,
                 "quantity": quantity,
                 "fill_price": fill_price,
                 "charges": charges,
@@ -286,7 +316,7 @@ class PaperTradingEngine:
         db.refresh(order)
 
         logger.info(
-            f"[PAPER TRADING] {user_id} FILLED {order_type} {side} {quantity} {order_in.symbol} "
+            f"[PAPER TRADING] {user_id} FILLED {order_type} {side} {quantity} {sym_clean} "
             f"@ ₹{fill_price:.2f} (Charges: ₹{charges:.2f}, Realized P&L: ₹{realized_pnl:.2f})"
         )
         return order
@@ -311,6 +341,184 @@ class PaperTradingEngine:
         db.refresh(order)
         logger.info(f"[PAPER TRADING] Order {order_id} cancelled by user {user_id}")
         return order
+
+    @classmethod
+    def process_market_tick(
+        cls,
+        db: Session,
+        symbol: str,
+        current_market_price: float,
+        timestamp: Optional[str] = None
+    ) -> List[Order]:
+        """
+        Event-driven pending order evaluation.
+        Processes all eligible PENDING orders for the given symbol upon new market price update.
+        """
+        cost_model = CostModel(slippage_pct=0.05, brokerage_per_trade=20.0)
+        sym_clean = symbol.upper()
+
+        pending_orders = db.query(Order).filter(
+            Order.symbol == sym_clean,
+            Order.status == "PENDING"
+        ).all()
+
+        filled_orders: List[Order] = []
+
+        for order in pending_orders:
+            # Re-fetch order status to prevent race conditions
+            if order.status != "PENDING":
+                continue
+
+            user_id = order.user_id
+            side = order.side.upper()
+            order_type = order.order_type.upper()
+            quantity = order.quantity
+
+            should_fill = False
+            nominal_exec_price = current_market_price
+
+            if order_type == "LIMIT":
+                limit_p = order.limit_price or 0.0
+                if side == "BUY":
+                    candidate_p = cost_model.calculate_execution_price(current_market_price, "BUY")
+                    if candidate_p <= limit_p:
+                        should_fill = True
+                        nominal_exec_price = current_market_price
+                else:  # SELL
+                    candidate_p = cost_model.calculate_execution_price(current_market_price, "SELL")
+                    if candidate_p >= limit_p:
+                        should_fill = True
+                        nominal_exec_price = current_market_price
+
+            elif order_type == "STOP_LOSS":
+                stop_p = order.stop_price or 0.0
+                if side == "BUY":
+                    if current_market_price >= stop_p:
+                        should_fill = True
+                        nominal_exec_price = max(current_market_price, stop_p)
+                else:  # SELL
+                    if current_market_price <= stop_p:
+                        should_fill = True
+                        nominal_exec_price = min(current_market_price, stop_p)
+
+            if not should_fill:
+                continue
+
+            portfolio = cls.get_or_create_portfolio(db, user_id, lock=True)
+            pos_query = db.query(Position).filter(
+                Position.user_id == user_id,
+                Position.symbol == sym_clean
+            )
+            try:
+                pos = pos_query.with_for_update().first()
+            except OperationalError:
+                pos = pos_query.first()
+
+            fill_price = cost_model.calculate_execution_price(nominal_exec_price, side)
+            charges = cost_model.calculate_charges(quantity, fill_price)
+
+            d_fill = to_decimal(fill_price)
+            d_qty = to_decimal(quantity)
+            d_charges = to_decimal(charges)
+            d_turnover = d_fill * d_qty
+
+            if side == "BUY":
+                d_total_req = d_turnover + d_charges
+                f_total_req = round_cur(d_total_req)
+
+                if portfolio.available_cash < f_total_req:
+                    logger.warning(f"Pending order {order.id} rejected due to insufficient funds at execution")
+                    order.status = "REJECTED"
+                    db.commit()
+                    continue
+
+                portfolio.available_cash = round_cur(to_decimal(portfolio.available_cash) - d_total_req)
+                acquisition_cost = d_turnover + d_charges
+                portfolio.invested_amount = round_cur(to_decimal(portfolio.invested_amount) + acquisition_cost)
+
+                if not pos:
+                    pos = Position(
+                        user_id=user_id,
+                        symbol=sym_clean,
+                        quantity=quantity,
+                        average_buy_price=round_cur(acquisition_cost / d_qty),
+                        current_price=fill_price,
+                        unrealized_pnl=0.0
+                    )
+                    db.add(pos)
+                else:
+                    old_total_cost = to_decimal(pos.quantity) * to_decimal(pos.average_buy_price)
+                    new_total_cost = old_total_cost + acquisition_cost
+                    new_qty = pos.quantity + quantity
+                    pos.quantity = new_qty
+                    pos.average_buy_price = round_cur(new_total_cost / to_decimal(new_qty))
+                    pos.current_price = fill_price
+                    pos.unrealized_pnl = round_cur((to_decimal(fill_price) - to_decimal(pos.average_buy_price)) * to_decimal(new_qty))
+
+                realized_pnl = 0.0
+
+            else:  # SELL
+                current_holdings = pos.quantity if pos else 0
+                if current_holdings < quantity:
+                    logger.warning(f"Pending order {order.id} rejected due to insufficient position inventory")
+                    order.status = "REJECTED"
+                    db.commit()
+                    continue
+
+                net_revenue = d_turnover - d_charges
+                f_net_revenue = round_cur(net_revenue)
+                portfolio.available_cash = round_cur(to_decimal(portfolio.available_cash) + net_revenue)
+
+                cost_basis = to_decimal(pos.average_buy_price) * d_qty
+                portfolio.invested_amount = round_cur(max(Decimal(0), to_decimal(portfolio.invested_amount) - cost_basis))
+
+                realized_trade_pnl = net_revenue - cost_basis
+                realized_pnl = round_cur(realized_trade_pnl)
+                portfolio.realized_pnl = round_cur(to_decimal(portfolio.realized_pnl) + realized_trade_pnl)
+
+                pos.quantity -= quantity
+                if pos.quantity == 0:
+                    pos.unrealized_pnl = 0.0
+                else:
+                    pos.current_price = fill_price
+                    pos.unrealized_pnl = round_cur((to_decimal(fill_price) - to_decimal(pos.average_buy_price)) * to_decimal(pos.quantity))
+
+            order.status = "FILLED"
+            order.filled_quantity = quantity
+            order.average_price = fill_price
+            order.charges = charges
+
+            trade = Trade(
+                user_id=user_id,
+                order_id=order.id,
+                symbol=sym_clean,
+                side=side,
+                quantity=quantity,
+                price=fill_price,
+                charges=charges,
+                realized_pnl=realized_pnl
+            )
+            db.add(trade)
+
+            audit = AuditLog(
+                user_id=user_id,
+                action=f"SIMULATED_PENDING_FILLED_{side}_{order_type}",
+                details={
+                    "order_id": order.id,
+                    "symbol": sym_clean,
+                    "quantity": quantity,
+                    "fill_price": fill_price,
+                    "charges": charges,
+                    "realized_pnl": realized_pnl
+                }
+            )
+            db.add(audit)
+            db.commit()
+            db.refresh(order)
+            filled_orders.append(order)
+            logger.info(f"[PAPER TRADING] Pending order {order.id} triggered and FILLED @ ₹{fill_price:.2f}")
+
+        return filled_orders
 
     @classmethod
     def get_portfolio_summary(cls, db: Session, user_id: str) -> PortfolioResponse:
