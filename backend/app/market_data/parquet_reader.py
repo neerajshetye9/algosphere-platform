@@ -1,7 +1,7 @@
 import os
 from abc import ABC, abstractmethod
 from typing import List, Optional, Dict, Tuple, Any
-from datetime import datetime
+from datetime import datetime, timezone
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pyarrow.compute as pc
@@ -41,8 +41,11 @@ class LocalStorageProvider(MarketDataStorageProvider):
         filters: Optional[List[Tuple[str, str, Any]]] = None
     ) -> pa.Table:
         path = self.get_dataset_path(symbol)
-        pyarrow_filters = filters if filters else None
-        return pq.read_table(path, columns=columns, filters=pyarrow_filters)
+        try:
+            return pq.read_table(path, columns=columns, filters=filters)
+        except Exception as e:
+            logger.debug(f"Local pushdown filter bypassed due to type incompatibility ({e})")
+            return pq.read_table(path, columns=columns)
 
 
 class S3StorageProvider(MarketDataStorageProvider):
@@ -77,8 +80,21 @@ class S3StorageProvider(MarketDataStorageProvider):
                 filters=pyarrow_filters
             )
         except Exception as e:
+            err_msg = str(e).lower()
+            if "kernel matching input types" in err_msg or "type error" in err_msg:
+                try:
+                    return pq.read_table(s3_path, filesystem=self.s3_fs, columns=columns)
+                except Exception as inner_e:
+                    e = inner_e
+                    err_msg = str(e).lower()
+
             logger.error(f"S3 Parquet read error for {s3_path}: {e}")
-            raise FileNotFoundError(f"S3 Parquet object '{s3_path}' could not be accessed: {str(e)}")
+            if "accessdenied" in err_msg or "forbidden" in err_msg or "permission" in err_msg:
+                raise PermissionError(f"Access denied reading S3 object '{s3_path}': {e}") from e
+            elif "nosuchkey" in err_msg or "not found" in err_msg or "does not exist" in err_msg:
+                raise FileNotFoundError(f"S3 Parquet object '{s3_path}' not found: {e}") from e
+            else:
+                raise IOError(f"I/O error reading S3 Parquet object '{s3_path}': {e}") from e
 
 
 def get_storage_provider() -> MarketDataStorageProvider:
@@ -89,6 +105,33 @@ def get_storage_provider() -> MarketDataStorageProvider:
 
 
 class ParquetDataReader:
+    @classmethod
+    def _normalize_timestamp(cls, val: Any) -> Optional[str]:
+        if val is None:
+            return None
+        if isinstance(val, datetime):
+            if val.tzinfo is not None:
+                val = val.astimezone(timezone.utc).replace(tzinfo=None)
+            return val.strftime("%Y-%m-%d %H:%M:%S")
+        if isinstance(val, str):
+            s = val.strip()
+            if not s:
+                return None
+            s = s.replace("T", " ")
+            if "+" in s:
+                s = s.split("+")[0]
+            elif "-" in s[10:]:
+                s = s[:10] + s[10:].split("-")[0]
+            if s.endswith("Z"):
+                s = s[:-1]
+            return s[:19].strip()
+        s = str(val).strip().replace("T", " ")
+        if "+" in s:
+            s = s.split("+")[0]
+        if s.endswith("Z"):
+            s = s[:-1]
+        return s[:19].strip() if s else None
+
     @classmethod
     def load_candles(
         cls,
@@ -102,6 +145,7 @@ class ParquetDataReader:
         """
         Reads Parquet data via storage provider, applying projection pushdown,
         strict financial data validation, deduplication, and NSE session-anchored resampling.
+        Processes data in streaming batches to avoid full memory duplication.
         """
         provider = storage_provider or get_storage_provider()
         columns = ["datetime", "open", "high", "low", "close", "volume", "open_interest"]
@@ -117,56 +161,90 @@ class ParquetDataReader:
 
         # Sort chronologically by datetime
         table = table.sort_by([("datetime", "ascending")])
-        pydict = table.to_pydict()
-        n = len(pydict["datetime"])
+
+        col_names = table.column_names
+        dt_idx = col_names.index("datetime") if "datetime" in col_names else -1
+        o_idx = col_names.index("open") if "open" in col_names else -1
+        h_idx = col_names.index("high") if "high" in col_names else -1
+        l_idx = col_names.index("low") if "low" in col_names else -1
+        c_idx = col_names.index("close") if "close" in col_names else -1
+        v_idx = col_names.index("volume") if "volume" in col_names else -1
+        oi_idx = col_names.index("open_interest") if "open_interest" in col_names else -1
+
+        if dt_idx == -1 or o_idx == -1 or h_idx == -1 or l_idx == -1 or c_idx == -1 or v_idx == -1:
+            raise ValueError(f"Parquet table for '{symbol}' missing required OHLCV columns: {col_names}")
 
         raw_candles: List[Candle] = []
         seen_timestamps = set()
         invalid_count = 0
 
-        for i in range(n):
-            ts = pydict["datetime"][i]
-            if not ts or not isinstance(ts, str):
-                invalid_count += 1
-                continue
+        # Stream record batches to avoid full memory dictionary materialization
+        for batch in table.to_batches():
+            dt_col = batch.column(dt_idx)
+            open_col = batch.column(o_idx)
+            high_col = batch.column(h_idx)
+            low_col = batch.column(l_idx)
+            close_col = batch.column(c_idx)
+            vol_col = batch.column(v_idx)
+            oi_col = batch.column(oi_idx) if oi_idx != -1 else None
 
-            ts_clean = ts.strip()
-            if ts_clean in seen_timestamps:
-                # Deduplicate identical timestamps
-                continue
+            for i in range(batch.num_rows):
+                raw_dt = dt_col[i].as_py()
+                ts_clean = cls._normalize_timestamp(raw_dt)
+                if not ts_clean:
+                    invalid_count += 1
+                    continue
 
-            try:
-                o = float(pydict["open"][i])
-                h = float(pydict["high"][i])
-                l = float(pydict["low"][i])
-                c = float(pydict["close"][i])
-                v = float(pydict["volume"][i])
-            except (ValueError, TypeError):
-                invalid_count += 1
-                continue
+                if ts_clean in seen_timestamps:
+                    continue
 
-            # Strict financial sanity validation:
-            # 1. Non-negative prices and volume
-            if o <= 0 or h <= 0 or l <= 0 or c <= 0 or v < 0:
-                invalid_count += 1
-                continue
-            # 2. High must be >= max(open, close) and low <= min(open, close)
-            if h < max(o, c) or l > min(o, c) or h < l:
-                invalid_count += 1
-                continue
+                # In-memory range filter in case pushdown filters were bypassed
+                if start_date and ts_clean < f"{start_date} 00:00:00":
+                    continue
+                if end_date and ts_clean > f"{end_date} 23:59:59":
+                    continue
 
-            seen_timestamps.add(ts_clean)
-            raw_candles.append(
-                Candle(
-                    timestamp=ts_clean,
-                    open=o,
-                    high=h,
-                    low=l,
-                    close=c,
-                    volume=v,
-                    open_interest=float(pydict["open_interest"][i]) if pydict.get("open_interest") and pydict["open_interest"][i] is not None else None
+                try:
+                    o = float(open_col[i].as_py())
+                    h = float(high_col[i].as_py())
+                    l = float(low_col[i].as_py())
+                    c = float(close_col[i].as_py())
+                    v = float(vol_col[i].as_py())
+                except (ValueError, TypeError):
+                    invalid_count += 1
+                    continue
+
+                # Strict financial sanity validation:
+                # 1. Non-negative prices and volume
+                if o <= 0 or h <= 0 or l <= 0 or c <= 0 or v < 0:
+                    invalid_count += 1
+                    continue
+                # 2. High must be >= max(open, close) and low <= min(open, close)
+                if h < max(o, c) or l > min(o, c) or h < l:
+                    invalid_count += 1
+                    continue
+
+                oi_val = None
+                if oi_col is not None:
+                    raw_oi = oi_col[i].as_py()
+                    if raw_oi is not None:
+                        try:
+                            oi_val = float(raw_oi)
+                        except (ValueError, TypeError):
+                            oi_val = None
+
+                seen_timestamps.add(ts_clean)
+                raw_candles.append(
+                    Candle(
+                        timestamp=ts_clean,
+                        open=o,
+                        high=h,
+                        low=l,
+                        close=c,
+                        volume=v,
+                        open_interest=oi_val
+                    )
                 )
-            )
 
         if invalid_count > 0:
             logger.warning(f"Filtered out {invalid_count} corrupted or invalid candle bars for {symbol}")
