@@ -1,10 +1,10 @@
 import asyncio
 import inspect
-from collections import deque
-from typing import Dict, List, Optional, Callable, Any
+import heapq
+from typing import Dict, List, Optional, Callable, Any, Tuple
 from datetime import datetime
 from backend.app.schemas.schemas import Candle, MarketQuote
-from backend.app.market_data.parquet_reader import ParquetDataReader
+from backend.app.market_data.parquet_reader import ParquetDataReader, ParquetDataConflictError
 from backend.app.core.logging import logger
 
 MAX_REPLAY_CANDLES = 50000
@@ -40,12 +40,13 @@ class ReplaySession:
         self.requested_start_date = start_date
         self.max_replay_limit = MAX_REPLAY_CANDLES
 
-        buffer: deque[Candle] = deque(maxlen=MAX_REPLAY_CANDLES)
+        # Top-K min-heap bounded strictly to MAX_REPLAY_CANDLES.
+        # Guarantees that the retained 50,000 candles are the chronologically latest candles,
+        # even if the underlying Parquet provider yields deliberately unsorted or shuffled batches.
+        # Key: candle.timestamp. Root of heap (min_heap[0]) has the earliest timestamp among top-K.
+        min_heap: List[Tuple[str, int, Candle]] = []
         total_count = 0
-        needs_sort = False
-        last_ts = None
 
-        # Incrementally stream candles in batches so memory is strictly bounded by MAX_REPLAY_CANDLES + batch_size
         for batch in ParquetDataReader.iter_candles(
             symbol=symbol,
             start_date=start_date,
@@ -54,10 +55,12 @@ class ReplaySession:
         ):
             for candle in batch:
                 total_count += 1
-                if last_ts and candle.timestamp < last_ts:
-                    needs_sort = True
-                last_ts = candle.timestamp
-                buffer.append(candle)
+                item = (candle.timestamp, total_count, candle)
+                if len(min_heap) < MAX_REPLAY_CANDLES:
+                    heapq.heappush(min_heap, item)
+                else:
+                    if candle.timestamp > min_heap[0][0]:
+                        heapq.heappushpop(min_heap, item)
 
         self.total_available_candles = total_count
         self.is_truncated = total_count > MAX_REPLAY_CANDLES
@@ -67,11 +70,29 @@ class ReplaySession:
                 f"to prevent unbounded memory growth in real-time replay session {self.session_id}."
             )
 
-        candles = list(buffer)
-        if needs_sort:
-            candles.sort(key=lambda c: c.timestamp)
+        # Sort the retained latest 50,000 candles in chronological order
+        min_heap.sort(key=lambda x: (x[0], x[1]))
 
-        self.candles = candles
+        # Validate duplicate integrity on the retained window
+        deduped: List[Candle] = []
+        for _, _, c in min_heap:
+            if deduped and deduped[-1].timestamp == c.timestamp:
+                prev = deduped[-1]
+                prev_obs = (prev.open, prev.high, prev.low, prev.close, prev.volume, prev.open_interest)
+                c_obs = (c.open, c.high, c.low, c.close, c.volume, c.open_interest)
+                if prev_obs != c_obs:
+                    fields = ["open", "high", "low", "close", "volume", "open_interest"]
+                    diffs = [fields[k] for k in range(len(fields)) if prev_obs[k] != c_obs[k]]
+                    raise ParquetDataConflictError(
+                        f"Conflicting candle observation for {symbol} at {c.timestamp}: "
+                        f"discrepancy in {diffs} (existing: {prev_obs}, incoming: {c_obs}). "
+                        f"Data integrity requires identical observation consensus."
+                    )
+                # Identical duplicate: skip safely
+                continue
+            deduped.append(c)
+
+        self.candles = deduped
         self.candles_loaded = len(self.candles)
         self.first_replay_timestamp = self.candles[0].timestamp if self.candles else None
         self.last_replay_timestamp = self.candles[-1].timestamp if self.candles else None

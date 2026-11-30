@@ -1888,3 +1888,193 @@ def test_duplicate_and_out_of_order_stream_guarantees(tmp_path):
         for _ in fut_reader.iter_futures(batch_size=10):
             pass
 
+
+def test_replay_deliberately_unsorted_batches_over_50k(monkeypatch):
+    """
+    Regression test: Replay ordering must guarantee that the retained 50,000 candles
+    are the chronologically latest, even if the underlying Parquet provider returns
+    deliberately unsorted or shuffled batches exceeding 50,000 candles.
+    """
+    from backend.app.schemas.schemas import Candle
+    from backend.app.market_data.replay import ReplaySession, MAX_REPLAY_CANDLES
+    from backend.app.market_data.parquet_reader import ParquetDataReader
+
+    # 12 batches of 5,000 candles = 60,000 candles
+    batches = [
+        [
+            Candle(
+                timestamp=f"2026-01-01 {batch_idx * 5000 + i:06d}",
+                open=100.0 + i,
+                high=105.0 + i,
+                low=95.0 + i,
+                close=102.0 + i,
+                volume=1000
+            )
+            for i in range(5000)
+        ]
+        for batch_idx in range(12)
+    ]
+
+    # Deliberately yield batches in scrambled / non-chronological order
+    scrambled_order = [7, 2, 11, 0, 5, 9, 1, 10, 3, 6, 4, 8]
+    def mock_iter_scrambled(*args, **kwargs):
+        for idx in scrambled_order:
+            yield batches[idx]
+
+    monkeypatch.setattr(ParquetDataReader, "iter_candles", mock_iter_scrambled)
+
+    sess = ReplaySession("sess_scrambled", owner_id="user_test")
+    sess.load_dataset("SCRAMBLED_SYM", timeframe="1m")
+
+    assert sess.total_available_candles == 60000
+    assert sess.is_truncated is True
+    assert sess.candles_loaded == MAX_REPLAY_CANDLES
+    assert len(sess.candles) == MAX_REPLAY_CANDLES
+
+    # Must retain candles #10000 through #59999 chronologically
+    assert sess.first_replay_timestamp == "2026-01-01 010000"
+    assert sess.last_replay_timestamp == "2026-01-01 059999"
+    assert sess.candles[0].timestamp == "2026-01-01 010000"
+    assert sess.candles[-1].timestamp == "2026-01-01 059999"
+
+    # Strictly monotonically increasing timestamps
+    for i in range(1, len(sess.candles)):
+        assert sess.candles[i].timestamp > sess.candles[i - 1].timestamp
+
+
+def test_parquet_data_conflict_error_on_conflicting_duplicates(tmp_path):
+    """
+    Regression test: Conflicting duplicate OHLCV/OI observations must raise an explicit
+    ParquetDataConflictError, never merely log and skip.
+    Tests:
+    1. Adjacent conflicting duplicates raise ParquetDataConflictError in iter_candles and load_candles.
+    2. Non-adjacent conflicting duplicates separated by >1,000 records in unsorted input
+       raise ParquetDataConflictError in load_candles.
+    3. Non-adjacent identical duplicates separated by >1,000 records in unsorted input
+       are safely deduplicated without error.
+    """
+    from backend.app.market_data.parquet_reader import (
+        ParquetDataReader, ParquetDataConflictError, MarketDataStorageProvider
+    )
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    class DirectProvider(MarketDataStorageProvider):
+        def __init__(self, path: str):
+            self.path = path
+        def get_parquet_file(self, symbol: str):
+            return pq.ParquetFile(self.path), self.path
+        def iter_batches(self, symbol, columns, batch_size=65536, start_date=None, end_date=None):
+            pf, _ = self.get_parquet_file(symbol)
+            yield from pf.iter_batches(batch_size=batch_size, columns=columns)
+        def read_table(self, symbol, columns, filters=None):
+            return pq.read_table(self.path, columns=columns)
+
+    # 1. Adjacent conflicting duplicates (different close at same timestamp)
+    f1 = str(tmp_path / "conflicting_adjacent.parquet")
+    t1 = pa.Table.from_pydict({
+        "datetime": ["2026-10-01 09:15:00", "2026-10-01 09:15:00"],
+        "open": [100.0, 100.0],
+        "high": [105.0, 105.0],
+        "low": [99.0, 99.0],
+        "close": [102.0, 104.5],  # Conflict!
+        "volume": [1000, 1000],
+        "open_interest": [0, 0]
+    })
+    pq.write_table(t1, f1)
+    p1 = DirectProvider(f1)
+
+    with pytest.raises(ParquetDataConflictError, match="Conflicting candle observation"):
+        list(ParquetDataReader.iter_candles("TEST_CONF1", storage_provider=p1))
+
+    with pytest.raises(ParquetDataConflictError, match="Conflicting candle observation"):
+        ParquetDataReader.load_candles("TEST_CONF1", storage_provider=p1)
+
+    # 2. Conflicting duplicates separated by >1,000 records in deliberately unsorted input
+    f2 = str(tmp_path / "conflicting_separated.parquet")
+    timestamps = ["2026-10-01 09:15:00"]
+    opens = [100.0]
+    highs = [105.0]
+    lows = [99.0]
+    closes = [102.0]
+    volumes = [1000]
+    ois = [0]
+
+    # Insert 1,100 intervening distinct records
+    base_dt = datetime(2026, 10, 1, 9, 16, 0)
+    for i in range(1100):
+        cur_dt = base_dt + timedelta(minutes=i)
+        timestamps.append(cur_dt.strftime("%Y-%m-%d %H:%M:%S"))
+        opens.append(100.0 + (i * 0.01))
+        highs.append(105.0 + (i * 0.01))
+        lows.append(99.0 + (i * 0.01))
+        closes.append(102.0 + (i * 0.01))
+        volumes.append(1000)
+        ois.append(0)
+
+    # Now append conflicting duplicate for 09:15:00 at index 1101
+    timestamps.append("2026-10-01 09:15:00")
+    opens.append(100.0)
+    highs.append(105.0)
+    lows.append(99.0)
+    closes.append(104.5)  # Conflict!
+    volumes.append(1000)
+    ois.append(0)
+
+    t2 = pa.Table.from_pydict({
+        "datetime": timestamps,
+        "open": opens,
+        "high": highs,
+        "low": lows,
+        "close": closes,
+        "volume": volumes,
+        "open_interest": ois
+    })
+    pq.write_table(t2, f2)
+    p2 = DirectProvider(f2)
+
+    with pytest.raises(ParquetDataConflictError, match="Conflicting candle observation"):
+        ParquetDataReader.load_candles("TEST_CONF2", storage_provider=p2)
+
+    # 3. Identical duplicates separated by >1,000 records in unsorted input (consensus -> safe deduplication)
+    f3 = str(tmp_path / "identical_separated.parquet")
+    closes[-1] = 102.0
+    t3 = pa.Table.from_pydict({
+        "datetime": timestamps,
+        "open": opens,
+        "high": highs,
+        "low": lows,
+        "close": closes,
+        "volume": volumes,
+        "open_interest": ois
+    })
+    pq.write_table(t3, f3)
+    p3 = DirectProvider(f3)
+
+    candles = ParquetDataReader.load_candles("TEST_IDENTICAL", storage_provider=p3)
+    # Total input: 1102 rows. Deduplication must produce exactly 1101 unique rows
+    assert len(candles) == 1101
+    assert candles[0].timestamp == "2026-10-01 09:15:00"
+    assert candles[0].close == 102.0
+
+
+def test_replay_duplicate_conflict_rejection(monkeypatch):
+    """
+    Regression test: ReplaySession.load_dataset() raises ParquetDataConflictError
+    when conflicting duplicate observations occur in the replay window.
+    """
+    from backend.app.schemas.schemas import Candle
+    from backend.app.market_data.replay import ReplaySession
+    from backend.app.market_data.parquet_reader import ParquetDataReader, ParquetDataConflictError
+
+    def mock_conflicting_stream(*args, **kwargs):
+        yield [
+            Candle(timestamp="2026-01-01 09:15:00", open=100.0, high=105.0, low=95.0, close=102.0, volume=1000),
+            Candle(timestamp="2026-01-01 09:15:00", open=100.0, high=105.0, low=95.0, close=104.0, volume=1000),  # Conflicting!
+        ]
+
+    monkeypatch.setattr(ParquetDataReader, "iter_candles", mock_conflicting_stream)
+    sess = ReplaySession("sess_conflict", owner_id="user_test")
+    with pytest.raises(ParquetDataConflictError, match="Conflicting candle observation"):
+        sess.load_dataset("CONFLICT_SYM")
+

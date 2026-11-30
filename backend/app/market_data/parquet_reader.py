@@ -227,6 +227,11 @@ def get_storage_provider() -> MarketDataStorageProvider:
     return LocalStorageProvider()
 
 
+class ParquetDataConflictError(ValueError):
+    """Raised when conflicting OHLCV/OI candle observations exist at the exact same timestamp."""
+    pass
+
+
 class ParquetDataReader:
     @classmethod
     def _normalize_timestamp(cls, val: Any) -> Optional[str]:
@@ -409,13 +414,19 @@ class ParquetDataReader:
                         except (ValueError, TypeError):
                             oi_val = None
 
-                # Bounded sliding window deduplication (O(1) memory)
+                # Bounded sliding window deduplication & conflict detection (O(1) memory)
                 if ts_clean in seen_cache:
                     existing = seen_cache[ts_clean]
-                    if existing == (o, h, l, c, v, oi_val):
+                    incoming = (o, h, l, c, v, oi_val)
+                    if existing == incoming:
                         continue
-                    logger.warning(f"Conflicting candle at {ts_clean}: existing {existing} vs new {(o, h, l, c, v, oi_val)}")
-                    continue
+                    fields = ["open", "high", "low", "close", "volume", "open_interest"]
+                    diffs = [fields[k] for k in range(len(fields)) if existing[k] != incoming[k]]
+                    raise ParquetDataConflictError(
+                        f"Conflicting candle observation for {symbol} at {ts_clean}: "
+                        f"discrepancy in {diffs} (existing: {existing}, incoming: {incoming}). "
+                        f"Data integrity requires identical observation consensus."
+                    )
 
                 seen_cache[ts_clean] = (o, h, l, c, v, oi_val)
                 if len(seen_cache) > 1000:
@@ -545,6 +556,26 @@ class ParquetDataReader:
 
         if needs_sort:
             candles.sort(key=lambda c: c.timestamp)
+
+        # Full-scan duplicate check across the entire candle set (catches duplicates separated by >1,000 in unsorted streams)
+        deduped: List[Candle] = []
+        for c in candles:
+            if deduped and deduped[-1].timestamp == c.timestamp:
+                prev = deduped[-1]
+                prev_obs = (prev.open, prev.high, prev.low, prev.close, prev.volume, prev.open_interest)
+                c_obs = (c.open, c.high, c.low, c.close, c.volume, c.open_interest)
+                if prev_obs != c_obs:
+                    fields = ["open", "high", "low", "close", "volume", "open_interest"]
+                    diffs = [fields[k] for k in range(len(fields)) if prev_obs[k] != c_obs[k]]
+                    raise ParquetDataConflictError(
+                        f"Conflicting candle observation for {symbol} at {c.timestamp}: "
+                        f"discrepancy in {diffs} (existing: {prev_obs}, incoming: {c_obs}). "
+                        f"Data integrity requires identical observation consensus."
+                    )
+                # Identical duplicate: deduplicate safely
+                continue
+            deduped.append(c)
+        candles = deduped
 
         if limit and len(candles) > limit:
             return candles[-limit:]
