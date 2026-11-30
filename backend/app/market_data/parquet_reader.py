@@ -279,20 +279,18 @@ class ParquetDataReader:
         return s[:19].strip() if s else None
 
     @classmethod
-    def load_candles(
+    def iter_candles(
         cls,
         symbol: str,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         timeframe: str = "1m",
-        limit: Optional[int] = None,
+        batch_size: int = 5000,
         storage_provider: Optional[MarketDataStorageProvider] = None
-    ) -> List[Candle]:
+    ) -> Iterator[List[Candle]]:
         """
-        Reads Parquet data via storage provider, applying projection pushdown,
-        strict financial data validation, deduplication, and NSE session-anchored resampling.
-        Processes data in streaming batches to avoid full memory duplication.
-        Never calls pq.read_table() on the streaming execution path.
+        Incrementally streams resampled candles in batches without full dataset materialization.
+        Maintains resampler state across batch chunks so higher-timeframe boundaries are correctly preserved.
         """
         provider = storage_provider or get_storage_provider()
         columns = ["datetime", "open", "high", "low", "close", "volume", "open_interest"]
@@ -308,28 +306,44 @@ class ParquetDataReader:
                 try:
                     reader = historical_dataset_service.get_spot_reader(target_und)
                     if reader.is_available:
-                        # Internal research/backtesting: access full historical range without REST caps
-                        return reader.get_candles(
+                        yield from reader.iter_candles(
                             start_date=start_date,
                             end_date=end_date,
                             timeframe=timeframe,
-                            limit=limit
+                            batch_size=batch_size
                         )
+                        return
                 except Exception as e:
-                    logger.debug(f"Historical spot fallback failed for {symbol}: {e}")
+                    logger.debug(f"Historical spot fallback failed in iter_candles for {symbol}: {e}")
             raise
 
-        # Date filtering pushdown bounds
         start_bound = f"{start_date} 00:00:00" if start_date else None
         end_bound = f"{end_date} 23:59:59" if end_date else None
 
-        raw_candles: List[Candle] = []
         seen_cache: OrderedDict[str, Tuple[float, float, float, float, float, Optional[float]]] = OrderedDict()
         invalid_count = 0
-        last_timestamp = None
-        needs_sort = False
 
-        # Stream batches directly from ParquetFile via storage provider (never calling pq.read_table)
+        tf = timeframe.lower()
+        is_1m = tf in ["1m", "1min"]
+        minutes_map = {
+            "3m": 3, "5m": 5, "15m": 15, "30m": 30,
+            "1h": 60, "1d": 1440
+        }
+        interval_min = minutes_map.get(tf, 5) if not is_1m else 1
+        SESSION_OPEN_MINUTES = 9 * 60 + 15
+
+        current_candle_batch: List[Candle] = []
+
+        # Higher-timeframe state across batches
+        current_bucket_key: Optional[str] = None
+        current_bucket_ts: Optional[str] = None
+        cur_open: Optional[float] = None
+        cur_high: Optional[float] = None
+        cur_low: Optional[float] = None
+        cur_close: Optional[float] = None
+        cur_volume: float = 0.0
+        cur_oi: Optional[float] = None
+
         for batch in provider.iter_batches(
             symbol=symbol.upper(),
             columns=columns,
@@ -379,11 +393,9 @@ class ParquetDataReader:
                     continue
 
                 # Strict financial sanity validation:
-                # 1. Non-negative prices and volume
                 if o <= 0 or h <= 0 or l <= 0 or c <= 0 or v < 0:
                     invalid_count += 1
                     continue
-                # 2. High must be >= max(open, close) and low <= min(open, close)
                 if h < max(o, c) or l > min(o, c) or h < l:
                     invalid_count += 1
                     continue
@@ -400,10 +412,8 @@ class ParquetDataReader:
                 # Bounded sliding window deduplication (O(1) memory)
                 if ts_clean in seen_cache:
                     existing = seen_cache[ts_clean]
-                    # If identical observation, deduplicate safely
                     if existing == (o, h, l, c, v, oi_val):
                         continue
-                    # Else conflicting duplicate within file/stream
                     logger.warning(f"Conflicting candle at {ts_clean}: existing {existing} vs new {(o, h, l, c, v, oi_val)}")
                     continue
 
@@ -411,44 +421,134 @@ class ParquetDataReader:
                 if len(seen_cache) > 1000:
                     seen_cache.popitem(last=False)
 
-                if last_timestamp and ts_clean < last_timestamp:
-                    needs_sort = True
-                last_timestamp = ts_clean
-
-                raw_candles.append(
-                    Candle(
-                        timestamp=ts_clean,
-                        open=o,
-                        high=h,
-                        low=l,
-                        close=c,
-                        volume=v,
-                        open_interest=oi_val
+                if is_1m:
+                    current_candle_batch.append(
+                        Candle(
+                            timestamp=ts_clean,
+                            open=o,
+                            high=h,
+                            low=l,
+                            close=c,
+                            volume=v,
+                            open_interest=oi_val
+                        )
                     )
+                    if len(current_candle_batch) >= batch_size:
+                        yield current_candle_batch
+                        current_candle_batch = []
+                else:
+                    # Higher-timeframe session-anchored resampling on the fly
+                    date_part = ts_clean.split(" ")[0] if " " in ts_clean else ts_clean.split("T")[0]
+                    if tf == "1d":
+                        bucket_key = date_part
+                        bucket_ts = f"{date_part} 09:15:00"
+                    else:
+                        try:
+                            dt = datetime.strptime(ts_clean[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+                            mod = dt.hour * 60 + dt.minute
+                            if mod >= SESSION_OPEN_MINUTES:
+                                b_idx = (mod - SESSION_OPEN_MINUTES) // interval_min
+                                b_start = SESSION_OPEN_MINUTES + (b_idx * interval_min)
+                            else:
+                                b_idx = mod // interval_min
+                                b_start = b_idx * interval_min
+                            hh, mm = divmod(b_start, 60)
+                            bucket_key = f"{date_part}_{hh:02d}:{mm:02d}"
+                            bucket_ts = f"{date_part} {hh:02d}:{mm:02d}:00"
+                        except Exception:
+                            bucket_key = date_part
+                            bucket_ts = f"{date_part} 09:15:00"
+
+                    if bucket_key == current_bucket_key:
+                        cur_high = max(cur_high, h)
+                        cur_low = min(cur_low, l)
+                        cur_close = c
+                        cur_volume += v
+                        if oi_val is not None:
+                            cur_oi = oi_val
+                    else:
+                        if current_bucket_key is not None:
+                            current_candle_batch.append(
+                                Candle(
+                                    timestamp=current_bucket_ts,
+                                    open=cur_open,
+                                    high=cur_high,
+                                    low=cur_low,
+                                    close=cur_close,
+                                    volume=cur_volume,
+                                    open_interest=cur_oi
+                                )
+                            )
+                            if len(current_candle_batch) >= batch_size:
+                                yield current_candle_batch
+                                current_candle_batch = []
+
+                        current_bucket_key = bucket_key
+                        current_bucket_ts = bucket_ts
+                        cur_open = o
+                        cur_high = h
+                        cur_low = l
+                        cur_close = c
+                        cur_volume = v
+                        cur_oi = oi_val
+
+        if not is_1m and current_bucket_key is not None:
+            current_candle_batch.append(
+                Candle(
+                    timestamp=current_bucket_ts,
+                    open=cur_open,
+                    high=cur_high,
+                    low=cur_low,
+                    close=cur_close,
+                    volume=cur_volume,
+                    open_interest=cur_oi
                 )
+            )
+
+        if current_candle_batch:
+            yield current_candle_batch
 
         if invalid_count > 0:
             logger.warning(f"Filtered out {invalid_count} corrupted or invalid candle bars for {symbol}")
+
+    @classmethod
+    def load_candles(
+        cls,
+        symbol: str,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        timeframe: str = "1m",
+        limit: Optional[int] = None,
+        storage_provider: Optional[MarketDataStorageProvider] = None
+    ) -> List[Candle]:
+        """
+        Loads candles via incremental streaming iterator, avoiding full raw table duplication.
+        Preserves chronological ordering and applies requested limit.
+        """
+        candles: List[Candle] = []
+        needs_sort = False
+        last_ts = None
+
+        for batch in cls.iter_candles(
+            symbol=symbol,
+            start_date=start_date,
+            end_date=end_date,
+            timeframe=timeframe,
+            batch_size=5000,
+            storage_provider=storage_provider
+        ):
+            for c in batch:
+                if last_ts and c.timestamp < last_ts:
+                    needs_sort = True
+                last_ts = c.timestamp
+                candles.append(c)
 
         if needs_sort:
-            raw_candles.sort(key=lambda c: c.timestamp)
+            candles.sort(key=lambda c: c.timestamp)
 
-        # Resample into requested timeframe
-        resampled = cls._resample(raw_candles, timeframe)
-
-        if limit and len(resampled) > limit:
-            return resampled[-limit:]
-        return resampled
-
-        if invalid_count > 0:
-            logger.warning(f"Filtered out {invalid_count} corrupted or invalid candle bars for {symbol}")
-
-        # Resample into requested timeframe
-        resampled = cls._resample(raw_candles, timeframe)
-
-        if limit and len(resampled) > limit:
-            return resampled[-limit:]
-        return resampled
+        if limit and len(candles) > limit:
+            return candles[-limit:]
+        return candles
 
     @classmethod
     def _resample(cls, candles: List[Candle], timeframe: str) -> List[Candle]:

@@ -324,26 +324,23 @@ class PaperTradingEngine:
     @classmethod
     def cancel_order(cls, db: Session, user_id: str, order_id: str) -> Order:
         """
-        Cancels an eligible pending simulated order atomically with row locking.
+        Cancels an eligible pending simulated order atomically with row locking / atomic update.
         """
-        query = db.query(Order).filter(
+        # Execute an atomic update to transition strictly from PENDING to CANCELLED
+        updated_count = db.query(Order).filter(
             Order.id == order_id,
-            Order.user_id == user_id
-        )
-        try:
-            order = query.with_for_update().first()
-        except OperationalError:
-            order = query.first()
+            Order.user_id == user_id,
+            Order.status == "PENDING"
+        ).update({"status": "CANCELLED"}, synchronize_session=False)
 
-        if not order:
-            raise EntityNotFoundException("Order", order_id)
-
-        if order.status != "PENDING":
+        if updated_count == 0:
+            order = db.query(Order).filter(Order.id == order_id, Order.user_id == user_id).first()
+            if not order:
+                raise EntityNotFoundException("Order", order_id)
             raise InvalidOrderException(f"Order cannot be cancelled. Current status: {order.status}")
 
-        order.status = "CANCELLED"
         db.commit()
-        db.refresh(order)
+        order = db.query(Order).filter(Order.id == order_id, Order.user_id == user_id).first()
         logger.info(f"[PAPER TRADING] Order {order_id} atomically cancelled by user {user_id}")
         return order
 

@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+from collections import deque
 from typing import Dict, List, Optional, Callable, Any
 from datetime import datetime
 from backend.app.schemas.schemas import Candle, MarketQuote
@@ -37,24 +38,40 @@ class ReplaySession:
         self.current_symbol = symbol
         self.timeframe = timeframe
         self.requested_start_date = start_date
-        raw = ParquetDataReader.load_candles(
+        self.max_replay_limit = MAX_REPLAY_CANDLES
+
+        buffer: deque[Candle] = deque(maxlen=MAX_REPLAY_CANDLES)
+        total_count = 0
+        needs_sort = False
+        last_ts = None
+
+        # Incrementally stream candles in batches so memory is strictly bounded by MAX_REPLAY_CANDLES + batch_size
+        for batch in ParquetDataReader.iter_candles(
             symbol=symbol,
             start_date=start_date,
-            timeframe=timeframe
-        )
-        self.total_available_candles = len(raw)
-        self.max_replay_limit = MAX_REPLAY_CANDLES
-        if len(raw) > MAX_REPLAY_CANDLES:
-            self.is_truncated = True
+            timeframe=timeframe,
+            batch_size=5000
+        ):
+            for candle in batch:
+                total_count += 1
+                if last_ts and candle.timestamp < last_ts:
+                    needs_sort = True
+                last_ts = candle.timestamp
+                buffer.append(candle)
+
+        self.total_available_candles = total_count
+        self.is_truncated = total_count > MAX_REPLAY_CANDLES
+        if self.is_truncated:
             logger.warning(
-                f"Replay dataset for {symbol} ({len(raw)} candles) capped to latest {MAX_REPLAY_CANDLES} "
+                f"Replay dataset for {symbol} ({total_count} candles) capped to latest {MAX_REPLAY_CANDLES} "
                 f"to prevent unbounded memory growth in real-time replay session {self.session_id}."
             )
-            self.candles = raw[-MAX_REPLAY_CANDLES:]
-        else:
-            self.is_truncated = False
-            self.candles = raw
 
+        candles = list(buffer)
+        if needs_sort:
+            candles.sort(key=lambda c: c.timestamp)
+
+        self.candles = candles
         self.candles_loaded = len(self.candles)
         self.first_replay_timestamp = self.candles[0].timestamp if self.candles else None
         self.last_replay_timestamp = self.candles[-1].timestamp if self.candles else None

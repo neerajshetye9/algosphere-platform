@@ -229,3 +229,17 @@ def test_local_and_s3_produce_equivalent_candles(sample_multibatch_parquet):
         assert c_loc.low == c_s3.low
         assert c_loc.close == c_s3.close
         assert c_loc.volume == c_s3.volume
+
+
+def test_parquet_data_reader_iter_candles_streaming(sample_multibatch_parquet):
+    """8. ParquetDataReader.iter_candles streams batches without full accumulation."""
+    file_path, _ = sample_multibatch_parquet
+    provider = DirectFileProvider(file_path)
+
+    batches = list(ParquetDataReader.iter_candles("TEST_STREAM", batch_size=3, storage_provider=provider))
+    assert len(batches) == 3  # 8 rows / 3 per batch -> batches of [3, 3, 2]
+    assert len(batches[0]) == 3
+    assert len(batches[1]) == 3
+    assert len(batches[2]) == 2
+    assert batches[0][0].timestamp == "2026-10-01 09:15:00"
+    assert batches[2][-1].timestamp == "2026-10-02 09:18:00"

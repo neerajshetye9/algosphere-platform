@@ -193,6 +193,7 @@ class HistoricalFuturesReader:
         e_d = datetime.strptime(end_date[:10], "%Y-%m-%d").date() if end_date else None
 
         seen_cache: OrderedDict[Tuple[str, str, str], Tuple[float, float, float, float, int, int]] = OrderedDict()
+        last_seen_ts_per_contract: OrderedDict[Tuple[str, str], Tuple[Any, str]] = OrderedDict()
         current_batch: List[FuturesBarItem] = []
 
         for f in files:
@@ -237,6 +238,21 @@ class HistoricalFuturesReader:
 
                     current_obs = (o_val, h_val, l_val, c_val, v_val, oi_val)
                     dedup_key = (ts_str, sym_val, exp_str)
+                    contract_key = (sym_val, exp_str)
+
+                    # Monotonic stream order check per contract:
+                    # In a chronological stream (t_k >= t_{k-1}), duplicates are guaranteed to be adjacent.
+                    # Out-of-order timestamps cannot sneak duplicates past the bounded 1,000-key window.
+                    if contract_key in last_seen_ts_per_contract:
+                        last_ts, last_ts_str = last_seen_ts_per_contract[contract_key]
+                        if raw_ts < last_ts:
+                            raise FuturesDataConflictError(
+                                f"Non-monotonic or out-of-order futures timestamp detected for contract {sym_val} ({exp_str}): "
+                                f"{ts_str} appeared after {last_ts_str}."
+                            )
+                    last_seen_ts_per_contract[contract_key] = (raw_ts, ts_str)
+                    if len(last_seen_ts_per_contract) > 1000:
+                        last_seen_ts_per_contract.popitem(last=False)
 
                     # Bounded sliding window deduplication & full-observation conflict detection (O(1) memory)
                     if dedup_key in seen_cache:

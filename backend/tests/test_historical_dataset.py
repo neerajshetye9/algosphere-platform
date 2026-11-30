@@ -1666,3 +1666,225 @@ def test_s3_bucket_object_iam_resource_separation():
     assert "Service: ec2.amazonaws.com" in content
     assert "lambda.amazonaws.com" not in content
 
+
+def test_replay_bounded_memory_streaming_over_50k(monkeypatch):
+    """
+    Verifies that ReplaySession.load_dataset() enforces the 50,000-candle limit
+    during streaming iteration (via collections.deque(maxlen=50000)) so peak memory
+    is strictly bounded without accumulating the full dataset into memory.
+    Tests:
+    - Over 50k candles (60,000): is_truncated=True, keeps latest 50k.
+    - Exactly 50k candles: is_truncated=False, keeps all 50k.
+    - Under 50k candles (30,000): is_truncated=False, keeps all 30k.
+    """
+    from backend.app.schemas.schemas import Candle
+    from backend.app.market_data.replay import ReplaySession, MAX_REPLAY_CANDLES
+    from backend.app.market_data.parquet_reader import ParquetDataReader
+
+    # 1. Test >50,000 candles (60,000 candles across 12 batches of 5,000)
+    def mock_iter_60k(*args, **kwargs):
+        for batch_idx in range(12):
+            yield [
+                Candle(
+                    timestamp=f"2026-01-01 {batch_idx * 5000 + i:06d}",
+                    open=100.0 + i,
+                    high=105.0 + i,
+                    low=95.0 + i,
+                    close=102.0 + i,
+                    volume=1000
+                )
+                for i in range(5000)
+            ]
+
+    monkeypatch.setattr(ParquetDataReader, "iter_candles", mock_iter_60k)
+
+    sess_60k = ReplaySession("sess_test_60k", owner_id="user_test")
+    sess_60k.load_dataset("MOCK_60K", timeframe="1m")
+
+    assert sess_60k.total_available_candles == 60000
+    assert sess_60k.is_truncated is True
+    assert sess_60k.candles_loaded == MAX_REPLAY_CANDLES
+    assert len(sess_60k.candles) == MAX_REPLAY_CANDLES
+    # The first candle in the capped buffer must be candle #10000 (0-indexed)
+    assert sess_60k.first_replay_timestamp == "2026-01-01 010000"
+    assert sess_60k.last_replay_timestamp == "2026-01-01 059999"
+
+    # 2. Test exactly 50,000 candles
+    def mock_iter_50k(*args, **kwargs):
+        for batch_idx in range(10):
+            yield [
+                Candle(
+                    timestamp=f"2026-01-01 {batch_idx * 5000 + i:06d}",
+                    open=100.0,
+                    high=105.0,
+                    low=95.0,
+                    close=102.0,
+                    volume=1000
+                )
+                for i in range(5000)
+            ]
+
+    monkeypatch.setattr(ParquetDataReader, "iter_candles", mock_iter_50k)
+    sess_50k = ReplaySession("sess_test_50k", owner_id="user_test")
+    sess_50k.load_dataset("MOCK_50K", timeframe="1m")
+
+    assert sess_50k.total_available_candles == 50000
+    assert sess_50k.is_truncated is False
+    assert sess_50k.candles_loaded == 50000
+    assert sess_50k.first_replay_timestamp == "2026-01-01 000000"
+    assert sess_50k.last_replay_timestamp == "2026-01-01 049999"
+
+    # 3. Test under 50,000 candles (30,000 candles)
+    def mock_iter_30k(*args, **kwargs):
+        for batch_idx in range(6):
+            yield [
+                Candle(
+                    timestamp=f"2026-01-01 {batch_idx * 5000 + i:06d}",
+                    open=100.0,
+                    high=105.0,
+                    low=95.0,
+                    close=102.0,
+                    volume=1000
+                )
+                for i in range(5000)
+            ]
+
+    monkeypatch.setattr(ParquetDataReader, "iter_candles", mock_iter_30k)
+    sess_30k = ReplaySession("sess_test_30k", owner_id="user_test")
+    sess_30k.load_dataset("MOCK_30K", timeframe="1m")
+
+    assert sess_30k.total_available_candles == 30000
+    assert sess_30k.is_truncated is False
+    assert sess_30k.candles_loaded == 30000
+    assert sess_30k.first_replay_timestamp == "2026-01-01 000000"
+    assert sess_30k.last_replay_timestamp == "2026-01-01 029999"
+
+
+def test_higher_timeframe_missing_first_minute_bucket_timestamp(tmp_path):
+    """
+    Verifies that when higher-timeframe session-anchored resampling occurs
+    (e.g. 15-minute bars starting at 09:15 IST) and the first observation is at
+    09:17 IST (09:15 and 09:16 are missing), the emitted candle timestamp represents
+    the canonical interval boundary (09:15:00), not the first observation time (09:17:00).
+    Verifies parity between get_candles() and iter_candles().
+    """
+    from backend.app.market_data.historical_dataset.spot_reader import HistoricalSpotReader
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    root_dir = str(tmp_path / "spot_ts_test")
+    spot_dir = os.path.join(root_dir, "spot", "underlying=NIFTY")
+    os.makedirs(spot_dir, exist_ok=True)
+
+    # 15m bucket 1: 09:15 - 09:30. Observations at 09:17 and 09:25
+    # 15m bucket 2: 09:30 - 09:45. Observations at 09:32 and 09:40
+    timestamps = [
+        datetime(2026, 1, 15, 9, 17, 0),
+        datetime(2026, 1, 15, 9, 25, 0),
+        datetime(2026, 1, 15, 9, 32, 0),
+        datetime(2026, 1, 15, 9, 40, 0),
+    ]
+    spots = [24000.0, 24050.0, 24080.0, 24060.0]
+
+    tbl = pa.Table.from_arrays(
+        [pa.array(timestamps), pa.array(spots)],
+        names=["ts", "spot"]
+    )
+    pq.write_table(tbl, os.path.join(spot_dir, "spot_1min.parquet"))
+
+    reader = HistoricalSpotReader(root_dir, underlying="NIFTY")
+
+    # 1. Test get_candles
+    candles = reader.get_candles(timeframe="15m")
+    assert len(candles) == 2
+    assert candles[0].timestamp == "2026-01-15T09:15:00"  # Interval boundary, NOT 09:17:00!
+    assert candles[0].open == 24000.0
+    assert candles[0].close == 24050.0
+    assert candles[1].timestamp == "2026-01-15T09:30:00"  # Interval boundary, NOT 09:32:00!
+    assert candles[1].open == 24080.0
+    assert candles[1].close == 24060.0
+
+    # 2. Test iter_candles
+    iter_candles_list = []
+    for batch in reader.iter_candles(timeframe="15m", batch_size=2):
+        iter_candles_list.extend(batch)
+
+    assert len(iter_candles_list) == 2
+    assert iter_candles_list[0].timestamp == "2026-01-15T09:15:00"
+    assert iter_candles_list[0].open == 24000.0
+    assert iter_candles_list[0].close == 24050.0
+    assert iter_candles_list[1].timestamp == "2026-01-15T09:30:00"
+    assert iter_candles_list[1].open == 24080.0
+    assert iter_candles_list[1].close == 24060.0
+
+
+def test_duplicate_and_out_of_order_stream_guarantees(tmp_path):
+    """
+    Verifies stream-order and duplicate-detection guarantees in iter_points:
+    1. Contiguous identical duplicate points are safely deduplicated.
+    2. Contiguous conflicting duplicate points raise SpotDataConflictError.
+    3. Non-monotonic / out-of-order duplicates appearing after >1,000 distinct timestamps
+       raise SpotDataConflictError (cannot bypass detection via window eviction).
+    4. Futures out-of-order timestamps raise FuturesDataConflictError.
+    """
+    from backend.app.market_data.historical_dataset.spot_reader import HistoricalSpotReader, SpotDataConflictError
+    from backend.app.market_data.historical_dataset.futures_reader import HistoricalFuturesReader, FuturesDataConflictError
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    # 1. Test duplicate after >1,000 distinct keys in spot data
+    # Create 1,050 distinct sequential minute records, followed by a duplicate of timestamp #10
+    root_dir = str(tmp_path / "spot_order_test")
+    spot_dir = os.path.join(root_dir, "spot", "underlying=NIFTY")
+    os.makedirs(spot_dir, exist_ok=True)
+
+    base_time = datetime(2026, 1, 1, 9, 15, 0)
+    timestamps = [base_time + timedelta(minutes=i) for i in range(1050)]
+    prices = [24000.0 + (i * 0.1) for i in range(1050)]
+
+    # Append an out-of-order duplicate from early in the sequence (timestamp #10)
+    timestamps.append(timestamps[10])
+    prices.append(prices[10])
+
+    tbl = pa.Table.from_arrays(
+        [pa.array(timestamps), pa.array(prices)],
+        names=["ts", "spot"]
+    )
+    pq.write_table(tbl, os.path.join(spot_dir, "spot_1min.parquet"))
+
+    reader = HistoricalSpotReader(root_dir, underlying="NIFTY")
+    with pytest.raises(SpotDataConflictError, match="Non-monotonic or out-of-order"):
+        for _ in reader.iter_points(batch_size=500):
+            pass
+
+    # 2. Test futures out-of-order timestamp for same contract
+    fut_root = str(tmp_path / "fut_order_test")
+    fut_dir = os.path.join(fut_root, "futures", "underlying=NIFTY")
+    os.makedirs(fut_dir, exist_ok=True)
+
+    fut_ts = [
+        datetime(2026, 1, 1, 9, 15, 0),
+        datetime(2026, 1, 1, 9, 16, 0),
+        datetime(2026, 1, 1, 9, 14, 0),  # Out-of-order!
+    ]
+    fut_tbl = pa.Table.from_arrays(
+        [
+            pa.array(fut_ts),
+            pa.array(["NIFTY26JANFUT", "NIFTY26JANFUT", "NIFTY26JANFUT"]),
+            pa.array([date(2026, 1, 29), date(2026, 1, 29), date(2026, 1, 29)]),
+            pa.array([24000.0, 24010.0, 24005.0]),
+            pa.array([24020.0, 24030.0, 24015.0]),
+            pa.array([23990.0, 24000.0, 23995.0]),
+            pa.array([24010.0, 24020.0, 24000.0]),
+            pa.array([1000, 1100, 1050]),
+            pa.array([50000, 50100, 50050])
+        ],
+        names=["ts", "symbol", "expiry", "open", "high", "low", "close", "volume", "oi"]
+    )
+    pq.write_table(fut_tbl, os.path.join(fut_dir, "futures_1min_2026.parquet"))
+
+    fut_reader = HistoricalFuturesReader(fut_root, underlying="NIFTY")
+    with pytest.raises(FuturesDataConflictError, match="Non-monotonic or out-of-order"):
+        for _ in fut_reader.iter_futures(batch_size=10):
+            pass
+

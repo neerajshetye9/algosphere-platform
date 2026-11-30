@@ -174,6 +174,8 @@ class HistoricalSpotReader:
 
         seen_cache: OrderedDict[str, float] = OrderedDict()
         current_batch: List[SpotPointItem] = []
+        last_seen_ts: Optional[Any] = None
+        last_seen_ts_str: Optional[str] = None
 
         # Iterate file by file in chronological order
         for f in files:
@@ -202,6 +204,15 @@ class HistoricalSpotReader:
 
                     ts_key = raw_ts.isoformat() if hasattr(raw_ts, "isoformat") else str(raw_ts)
 
+                    # Monotonic stream order check:
+                    # In a chronological stream (t_k >= t_{k-1}), duplicates are guaranteed to be adjacent.
+                    # Out-of-order timestamps cannot sneak duplicates past the bounded 1,000-key window.
+                    if last_seen_ts is not None and raw_ts < last_seen_ts:
+                        raise SpotDataConflictError(
+                            f"Non-monotonic or out-of-order spot timestamp detected: {ts_key} appeared after {last_seen_ts_str}. "
+                            f"Chronological ordering across and within files is required."
+                        )
+
                     # Bounded sliding window deduplication & conflict detection (O(1) auxiliary memory)
                     if ts_key in seen_cache:
                         existing_price = seen_cache[ts_key]
@@ -217,6 +228,9 @@ class HistoricalSpotReader:
                     seen_cache[ts_key] = price
                     if len(seen_cache) > 1000:
                         seen_cache.popitem(last=False)
+
+                    last_seen_ts = raw_ts
+                    last_seen_ts_str = ts_key
 
                     current_batch.append(
                         SpotPointItem(
@@ -298,9 +312,12 @@ class HistoricalSpotReader:
             candles: List[Candle] = []
             for bucket_key in sorted(grouped.keys()):
                 pts = grouped[bucket_key]
-                first_dt = pts[0][0]
                 prices = [p for _, p in pts]
-                ts_formatted = first_dt.isoformat() if hasattr(first_dt, "isoformat") else bucket_key.replace(" ", "T")
+                # Canonical session-anchored bucket boundary timestamp
+                if interval_min >= 1440:
+                    ts_formatted = f"{bucket_key}T09:15:00"
+                else:
+                    ts_formatted = bucket_key.replace(" ", "T")
                 c = Candle(
                     timestamp=ts_formatted,
                     open=round(prices[0], 2),
@@ -436,7 +453,7 @@ class HistoricalSpotReader:
                                 current_candle_batch = []
 
                         current_bucket_key = bucket_key
-                        current_bucket_ts = ts_str if interval_min < 1440 else bucket_ts
+                        current_bucket_ts = bucket_ts
                         cur_open = p.spot
                         cur_high = p.spot
                         cur_low = p.spot
