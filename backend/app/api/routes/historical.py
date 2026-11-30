@@ -1,5 +1,6 @@
 import re
 from typing import List, Optional
+from datetime import date, datetime
 from fastapi import APIRouter, Depends, Query, HTTPException, status
 from backend.app.dependencies import get_current_user
 from backend.app.models.entities import User
@@ -37,6 +38,51 @@ def _sanitize_error(e: Exception) -> str:
     # Redact local filesystem paths
     msg = re.sub(r"(/[\w.-]+)+", "<path>", msg)
     return msg
+
+def _validate_date(d_str: Optional[str], param_name: str) -> Optional[date]:
+    if not d_str:
+        return None
+    try:
+        parts = d_str.split("-")
+        if len(parts) != 3:
+            raise ValueError()
+        y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+        return date(y, m, d)
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid calendar date for '{param_name}': '{d_str}'. Must be a valid calendar date in YYYY-MM-DD format."
+        )
+
+def _validate_time(t_str: Optional[str], param_name: str = "at_time") -> None:
+    if not t_str:
+        return
+    try:
+        parts = t_str.split(":")
+        if len(parts) != 2:
+            raise ValueError()
+        h, m = int(parts[0]), int(parts[1])
+        if h < 0 or h > 23 or m < 0 or m > 59:
+            raise ValueError()
+    except Exception:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid time value for '{param_name}': '{t_str}'. Expected valid HH:MM (00:00 to 23:59)."
+        )
+
+def _validate_date_window(s_d: Optional[date], e_d: Optional[date], s_str: Optional[str], e_str: Optional[str], max_days: int = 180):
+    if s_d and e_d:
+        if s_d > e_d:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"start_date ({s_str}) cannot be after end_date ({e_str})."
+            )
+        span = (e_d - s_d).days
+        if span > max_days:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Requested date range spans {span} days, which exceeds the maximum allowed window of {max_days} days. Please narrow the date range or paginate requests."
+            )
 
 @router.get("/availability", response_model=DatasetAvailabilityResponse)
 def get_dataset_availability(current_user: User = Depends(get_current_user)):
@@ -87,7 +133,11 @@ def get_spot_points(
     Exposes authentic index-level spot price observations as a timestamp/point series.
     (Case B: Preserves the authentic index level without synthetic flat OHLC projection).
     """
+    s_d = _validate_date(start_date, "start_date")
+    e_d = _validate_date(end_date, "end_date")
+    _validate_date_window(s_d, e_d, start_date, end_date)
     _ensure_dataset_configured()
+
     try:
         points = historical_dataset_service.get_spot_points(
             underlying=underlying,
@@ -121,7 +171,11 @@ def get_spot_candles(
     1-minute bars represent flat synthetic OHLC (open=high=low=close=spot, is_derived=True).
     Higher timeframes are session-anchored (09:15 IST).
     """
+    s_d = _validate_date(start_date, "start_date")
+    e_d = _validate_date(end_date, "end_date")
+    _validate_date_window(s_d, e_d, start_date, end_date)
     _ensure_dataset_configured()
+
     try:
         candles = historical_dataset_service.get_spot_candles(
             underlying=underlying,
@@ -152,7 +206,12 @@ def get_futures(
     current_user: User = Depends(get_current_user)
 ):
     """Retrieves futures contract minute bars with open interest and expiry metadata."""
+    _validate_date(expiry, "expiry")
+    s_d = _validate_date(start_date, "start_date")
+    e_d = _validate_date(end_date, "end_date")
+    _validate_date_window(s_d, e_d, start_date, end_date)
     _ensure_dataset_configured()
+
     try:
         bars = historical_dataset_service.get_futures_bars(
             underlying=underlying,
@@ -185,6 +244,8 @@ def get_option_expiries(
         if not expiries:
             raise HTTPException(status_code=404, detail=f"No option expiries found for {underlying}.")
         return expiries
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=_sanitize_error(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -198,12 +259,17 @@ def get_option_strikes(
     current_user: User = Depends(get_current_user)
 ):
     """Lists available option strikes for a given trading date and optional expiry."""
+    _validate_date(date, "date")
+    _validate_date(expiry, "expiry")
     _ensure_dataset_configured()
+
     try:
         strikes = historical_dataset_service.get_option_strikes(underlying=underlying, query_date=date, expiry=expiry)
         if not strikes:
             raise HTTPException(status_code=404, detail=f"No strikes found for {underlying} on {date}.")
         return strikes
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=_sanitize_error(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -218,7 +284,11 @@ def get_option_chain(
     current_user: User = Depends(get_current_user)
 ):
     """Retrieves the full option chain at a specific minute with ATM selection based on parity forward."""
+    _validate_date(date, "date")
+    _validate_date(expiry, "expiry")
+    _validate_time(at_time, "at_time")
     _ensure_dataset_configured()
+
     try:
         chain_res = historical_dataset_service.get_option_chain(
             underlying=underlying,
@@ -229,6 +299,8 @@ def get_option_chain(
         if not chain_res.chain:
             raise HTTPException(status_code=404, detail=f"No option chain data found for {underlying} on {date} at {at_time}.")
         return chain_res
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=_sanitize_error(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -246,7 +318,10 @@ def get_option_contract(
     current_user: User = Depends(get_current_user)
 ):
     """Retrieves 1-minute historical bars for a specific contract with IV and Greeks."""
+    _validate_date(date, "date")
+    _validate_date(expiry, "expiry")
     _ensure_dataset_configured()
+
     try:
         bars = historical_dataset_service.get_option_contract(
             underlying=underlying,
@@ -260,6 +335,8 @@ def get_option_contract(
         if not bars:
             raise HTTPException(status_code=404, detail=f"No contract bars found for {underlying} {strike} {right} on {date}.")
         return bars
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=_sanitize_error(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -276,7 +353,10 @@ def get_option_straddle(
     current_user: User = Depends(get_current_user)
 ):
     """Retrieves synthetic straddle (CE + PE joined strictly on timestamp) with net Greeks."""
+    _validate_date(date, "date")
+    _validate_date(expiry, "expiry")
     _ensure_dataset_configured()
+
     try:
         straddle = historical_dataset_service.get_option_straddle(
             underlying=underlying,
@@ -289,6 +369,8 @@ def get_option_straddle(
         if not straddle:
             raise HTTPException(status_code=404, detail=f"No straddle could be formed for {underlying} on {date}.")
         return straddle
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=_sanitize_error(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -301,12 +383,16 @@ def get_expiry_depth(
     current_user: User = Depends(get_current_user)
 ):
     """Analyzes market depth across all listed expiries for a trading date."""
+    _validate_date(date, "date")
     _ensure_dataset_configured()
+
     try:
         depth = historical_dataset_service.get_expiry_depth(underlying=underlying, query_date=date)
         if not depth:
             raise HTTPException(status_code=404, detail=f"No depth data found for {underlying} on {date}.")
         return depth
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=_sanitize_error(e))
     except HTTPException:
         raise
     except Exception as e:

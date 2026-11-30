@@ -1,6 +1,7 @@
 import os
 import glob
 from typing import List, Optional, Tuple, Union, Iterator
+from collections import OrderedDict
 from datetime import datetime, date
 import polars as pl
 import pyarrow.parquet as pq
@@ -37,10 +38,14 @@ class HistoricalFuturesReader:
         """
         Resolves existing futures parquet files across discovered roots using resolved real paths.
         Distinct files sharing a basename are NOT discarded.
+        Files are ordered chronologically across roots.
         """
         seen_realpaths = set()
         files = []
-        matching_roots = self.discovery.get_roots_for_underlying(self.underlying)
+        def root_sort_key(r: DatasetRoot):
+            years = r.get_years(self.underlying)
+            return (min(years) if years else 9999, r.name)
+        matching_roots = sorted(self.discovery.get_roots_for_underlying(self.underlying), key=root_sort_key)
         for r in matching_roots:
             pattern = r.get_futures_glob(self.underlying)
             for f in sorted(glob.glob(pattern)):
@@ -111,19 +116,24 @@ class HistoricalFuturesReader:
         if df.is_empty():
             return []
 
-        # Detect conflicts across roots on (symbol, expiry, ts)
-        dups = df.filter(pl.col("ts").is_duplicated())
+        # Detect conflicts across roots on (symbol, expiry, ts) across complete observations
+        dups = df.filter(pl.struct(["ts", "expiry", "symbol"]).is_duplicated())
         if not dups.is_empty():
+            obs_cols = ["open", "high", "low", "close", "volume", "oi"]
             conflicts = (
                 dups.group_by(["ts", "expiry", "symbol"])
-                .agg(pl.col("close").n_unique().alias("unique_closes"), pl.col("close").alias("closes"))
-                .filter(pl.col("unique_closes") > 1)
+                .agg([pl.col(c).n_unique().alias(f"u_{c}") for c in obs_cols])
+                .filter(
+                    (pl.col("u_open") > 1) | (pl.col("u_high") > 1) | (pl.col("u_low") > 1) |
+                    (pl.col("u_close") > 1) | (pl.col("u_volume") > 1) | (pl.col("u_oi") > 1)
+                )
             )
             if not conflicts.is_empty():
                 first_c = conflicts.row(0, named=True)
+                diff_fields = [c for c in obs_cols if first_c[f"u_{c}"] > 1]
                 raise FuturesDataConflictError(
-                    f"Conflicting futures price observations for contract {first_c['symbol']} "
-                    f"expiring {first_c['expiry']} at {first_c['ts']}: closes {first_c['closes']}."
+                    f"Conflicting futures observation for contract {first_c['symbol']} "
+                    f"expiring {first_c['expiry']} at {first_c['ts']}: discrepancy in {diff_fields}."
                 )
 
         # Deduplicate identical records deterministically
@@ -158,6 +168,9 @@ class HistoricalFuturesReader:
 
         return items
 
+    # Convenience alias matching spot reader interface
+    load_df = load_futures
+
     def iter_futures(
         self,
         expiry: Optional[date] = None,
@@ -179,7 +192,7 @@ class HistoricalFuturesReader:
         s_d = datetime.strptime(start_date[:10], "%Y-%m-%d").date() if start_date else None
         e_d = datetime.strptime(end_date[:10], "%Y-%m-%d").date() if end_date else None
 
-        seen_keys = set()
+        seen_cache: OrderedDict[Tuple[str, str, str], Tuple[float, float, float, float, int, int]] = OrderedDict()
         current_batch: List[FuturesBarItem] = []
 
         for f in files:
@@ -215,21 +228,42 @@ class HistoricalFuturesReader:
                     exp_str = raw_exp.isoformat() if hasattr(raw_exp, "isoformat") else str(raw_exp)
                     ts_str = raw_ts.isoformat() if hasattr(raw_ts, "isoformat") else str(raw_ts)
 
+                    o_val = round(float(o_col[i].as_py()), 2)
+                    h_val = round(float(h_col[i].as_py()), 2)
+                    l_val = round(float(l_col[i].as_py()), 2)
+                    c_val = round(float(c_col[i].as_py()), 2)
+                    v_val = int(v_col[i].as_py() or 0)
+                    oi_val = int(oi_col[i].as_py() or 0)
+
+                    current_obs = (o_val, h_val, l_val, c_val, v_val, oi_val)
                     dedup_key = (ts_str, sym_val, exp_str)
-                    if dedup_key in seen_keys:
-                        continue
-                    seen_keys.add(dedup_key)
+
+                    # Bounded sliding window deduplication & full-observation conflict detection (O(1) memory)
+                    if dedup_key in seen_cache:
+                        existing_obs = seen_cache[dedup_key]
+                        if existing_obs == current_obs:
+                            continue
+                        fields = ["open", "high", "low", "close", "volume", "oi"]
+                        diffs = [fields[k] for k in range(len(fields)) if existing_obs[k] != current_obs[k]]
+                        raise FuturesDataConflictError(
+                            f"Conflicting futures observation for contract {sym_val} expiring {exp_str} at {ts_str}: "
+                            f"discrepancy in {diffs} (existing: {existing_obs}, incoming: {current_obs})."
+                        )
+
+                    seen_cache[dedup_key] = current_obs
+                    if len(seen_cache) > 1000:
+                        seen_cache.popitem(last=False)
 
                     item = FuturesBarItem(
                         timestamp=ts_str,
                         symbol=sym_val,
                         expiry=exp_str,
-                        open=round(float(o_col[i].as_py()), 2),
-                        high=round(float(h_col[i].as_py()), 2),
-                        low=round(float(l_col[i].as_py()), 2),
-                        close=round(float(c_col[i].as_py()), 2),
-                        volume=int(v_col[i].as_py() or 0),
-                        oi=int(oi_col[i].as_py() or 0)
+                        open=o_val,
+                        high=h_val,
+                        low=l_val,
+                        close=c_val,
+                        volume=v_val,
+                        oi=oi_val
                     )
                     current_batch.append(item)
 

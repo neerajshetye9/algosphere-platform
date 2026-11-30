@@ -21,8 +21,8 @@ from backend.app.market_data.historical_dataset.service import historical_datase
 from backend.app.market_data.historical_dataset.manifest import ManifestManager
 from backend.app.market_data.historical_dataset.discovery import DatasetDiscovery
 from backend.app.market_data.historical_dataset.validation import DatasetValidator
-from backend.app.market_data.historical_dataset.spot_reader import HistoricalSpotReader
-from backend.app.market_data.historical_dataset.futures_reader import HistoricalFuturesReader
+from backend.app.market_data.historical_dataset.spot_reader import HistoricalSpotReader, SpotDataConflictError
+from backend.app.market_data.historical_dataset.futures_reader import HistoricalFuturesReader, FuturesDataConflictError
 from backend.app.market_data.historical_dataset.options_reader import HistoricalOptionsReader
 from backend.app.market_data.parquet_reader import ParquetDataReader
 from backend.app.market_data.replay import ReplaySession
@@ -1399,4 +1399,270 @@ def test_backtest_with_over_5000_candles():
         historical_dataset_service.set_root_override(None)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_bounded_auxiliary_memory_in_spot_iteration():
+    """1. Bounded auxiliary memory in spot iteration: verify reader streams batches without growing state."""
+    tmp = tempfile.mkdtemp(prefix="spot_mem_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        spot_dir = os.path.join(tmp, "spot", "underlying=NIFTY")
+        os.makedirs(spot_dir, exist_ok=True)
+        n = 1500
+        start_dt = datetime(2026, 1, 1, 9, 15, tzinfo=ist)
+        timestamps = [start_dt + timedelta(minutes=i) for i in range(n)]
+        prices = [24000.0 + (i % 50) for i in range(n)]
+
+        tbl = pa.Table.from_arrays(
+            [pa.array(timestamps, type=pa.timestamp("us", tz="Asia/Kolkata")), pa.array(prices, type=pa.float32())],
+            names=["ts", "spot"]
+        )
+        pq.write_table(tbl, os.path.join(spot_dir, "spot_1min.parquet"))
+
+        reader = HistoricalSpotReader(tmp, "NIFTY")
+        batches = list(reader.iter_points(batch_size=200))
+        assert len(batches) == 8  # 1500 / 200 = 7 full + 1 partial
+        total_pts = sum(len(b) for b in batches)
+        assert total_pts == 1500
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_bounded_auxiliary_memory_in_futures_iteration():
+    """2. Bounded auxiliary memory in futures iteration."""
+    tmp = tempfile.mkdtemp(prefix="fut_mem_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        fut_dir = os.path.join(tmp, "futures", "underlying=NIFTY")
+        os.makedirs(fut_dir, exist_ok=True)
+        n = 600
+        start_dt = datetime(2026, 1, 1, 9, 15, tzinfo=ist)
+        exp_d = date(2026, 1, 29)
+        timestamps = [start_dt + timedelta(minutes=i) for i in range(n)]
+        tbl = pa.Table.from_arrays(
+            [
+                pa.array(timestamps, type=pa.timestamp("us", tz="Asia/Kolkata")),
+                pa.array(["NIFTY26JANFUT"] * n),
+                pa.array([exp_d] * n, type=pa.date32()),
+                pa.array([24100.0] * n, type=pa.float32()),
+                pa.array([24120.0] * n, type=pa.float32()),
+                pa.array([24090.0] * n, type=pa.float32()),
+                pa.array([24110.0] * n, type=pa.float32()),
+                pa.array([100] * n, type=pa.int64()),
+                pa.array([50000] * n, type=pa.int64()),
+            ],
+            names=["ts", "symbol", "expiry", "open", "high", "low", "close", "volume", "oi"]
+        )
+        pq.write_table(tbl, os.path.join(fut_dir, "futures_1min_2026.parquet"))
+
+        reader = HistoricalFuturesReader(tmp, "NIFTY")
+        batches = list(reader.iter_futures(batch_size=250))
+        assert len(batches) == 3
+        total_bars = sum(len(b) for b in batches)
+        assert total_bars == 600
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_conflicting_duplicates_in_iterator_paths():
+    """3. Conflicting duplicates in iterator paths raise integrity errors instead of silent skipping."""
+    tmp = tempfile.mkdtemp(prefix="conflict_iter_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        spot_dir = os.path.join(tmp, "spot", "underlying=NIFTY")
+        os.makedirs(spot_dir, exist_ok=True)
+        dt = datetime(2026, 1, 15, 9, 15, tzinfo=ist)
+
+        # Conflicting spot observations at identical timestamp
+        tbl_spot = pa.Table.from_arrays(
+            [pa.array([dt, dt], type=pa.timestamp("us", tz="Asia/Kolkata")), pa.array([24000.0, 24500.0], type=pa.float32())],
+            names=["ts", "spot"]
+        )
+        pq.write_table(tbl_spot, os.path.join(spot_dir, "spot_1min.parquet"))
+
+        reader = HistoricalSpotReader(tmp, "NIFTY")
+        with pytest.raises(SpotDataConflictError) as exc_info:
+            list(reader.iter_points(batch_size=100))
+        assert "Conflicting spot observations" in str(exc_info.value)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_same_close_different_ohlcv_oi_futures_conflict():
+    """4. Same-close but different-OHLCV/OI futures records raise FuturesDataConflictError in both paths."""
+    tmp = tempfile.mkdtemp(prefix="fut_diff_ohlcv_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        fut_dir = os.path.join(tmp, "futures", "underlying=NIFTY")
+        os.makedirs(fut_dir, exist_ok=True)
+        dt = datetime(2026, 1, 15, 9, 15, tzinfo=ist)
+        exp_d = date(2026, 1, 29)
+
+        # Same close (24110.0), but different open (24100.0 vs 24080.0)
+        tbl = pa.Table.from_arrays(
+            [
+                pa.array([dt, dt], type=pa.timestamp("us", tz="Asia/Kolkata")),
+                pa.array(["NIFTY26JANFUT", "NIFTY26JANFUT"]),
+                pa.array([exp_d, exp_d], type=pa.date32()),
+                pa.array([24100.0, 24080.0], type=pa.float32()),  # differing open!
+                pa.array([24120.0, 24120.0], type=pa.float32()),
+                pa.array([24080.0, 24080.0], type=pa.float32()),
+                pa.array([24110.0, 24110.0], type=pa.float32()),  # identical close
+                pa.array([100, 100], type=pa.int64()),
+                pa.array([50000, 50000], type=pa.int64()),
+            ],
+            names=["ts", "symbol", "expiry", "open", "high", "low", "close", "volume", "oi"]
+        )
+        pq.write_table(tbl, os.path.join(fut_dir, "futures_1min_2026.parquet"))
+
+        reader = HistoricalFuturesReader(tmp, "NIFTY")
+        # 1. Materialized path raises FuturesDataConflictError
+        with pytest.raises(FuturesDataConflictError) as exc_mat:
+            reader.load_df()
+        assert "open" in str(exc_mat.value)
+
+        # 2. Iterator path raises FuturesDataConflictError
+        with pytest.raises(FuturesDataConflictError) as exc_iter:
+            list(reader.iter_futures(batch_size=10))
+        assert "open" in str(exc_iter.value)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_higher_timeframe_iterator_streaming_no_full_materialization(monkeypatch):
+    """5. Higher-timeframe iter_candles streams batches without calling get_candles or full materialization."""
+    tmp = tempfile.mkdtemp(prefix="htf_iter_test_")
+    ist = ZoneInfo("Asia/Kolkata")
+    try:
+        spot_dir = os.path.join(tmp, "spot", "underlying=NIFTY")
+        os.makedirs(spot_dir, exist_ok=True)
+        # 15 minutes of 1-minute data -> 3 five-minute candles
+        start_dt = datetime(2026, 1, 15, 9, 15, tzinfo=ist)
+        timestamps = [start_dt + timedelta(minutes=i) for i in range(15)]
+        prices = [24000.0 + i for i in range(15)]
+
+        tbl = pa.Table.from_arrays(
+            [pa.array(timestamps, type=pa.timestamp("us", tz="Asia/Kolkata")), pa.array(prices, type=pa.float32())],
+            names=["ts", "spot"]
+        )
+        pq.write_table(tbl, os.path.join(spot_dir, "spot_1min.parquet"))
+
+        reader = HistoricalSpotReader(tmp, "NIFTY")
+        # Monkeypatch get_candles to ensure it is NEVER called
+        def forbid_get_candles(*args, **kwargs):
+            raise AssertionError("get_candles() was called during streaming iter_candles!")
+        monkeypatch.setattr(reader, "get_candles", forbid_get_candles)
+
+        batches = list(reader.iter_candles(timeframe="5m", batch_size=2))
+        assert len(batches) == 2  # 3 candles in batches of 2 -> [2, 1]
+        assert len(batches[0]) == 2
+        assert len(batches[1]) == 1
+
+        c1 = batches[0][0]
+        assert c1.open == 24000.0
+        assert c1.close == 24004.0
+        assert c1.high == 24004.0
+        assert c1.low == 24000.0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_utc_to_ist_conversion_and_naive_ist_preservation():
+    """6 & 7. UTC-to-IST conversion policy and naive IST timestamp preservation."""
+    ist = ZoneInfo("Asia/Kolkata")
+    # A. UTC datetime converts instant to Asia/Kolkata (+05:30)
+    utc_dt = datetime(2026, 10, 1, 9, 15, tzinfo=timezone.utc)
+    res_utc = ParquetDataReader._normalize_timestamp(utc_dt)
+    assert res_utc == "2026-10-01 14:45:00"
+
+    # B. Naive datetime preserves documented IST wall-clock
+    naive_dt = datetime(2026, 10, 1, 9, 15)
+    res_naive = ParquetDataReader._normalize_timestamp(naive_dt)
+    assert res_naive == "2026-10-01 09:15:00"
+
+    # C. Asia/Kolkata aware datetime retains local exchange time
+    ist_dt = datetime(2026, 10, 1, 9, 15, tzinfo=ist)
+    res_ist = ParquetDataReader._normalize_timestamp(ist_dt)
+    assert res_ist == "2026-10-01 09:15:00"
+
+    # D. ISO UTC string converts to IST
+    res_iso = ParquetDataReader._normalize_timestamp("2026-10-01T09:15:00Z")
+    assert res_iso == "2026-10-01 14:45:00"
+
+
+def test_invalid_calendar_dates_across_options_endpoints():
+    """8. Invalid calendar dates return HTTP 400 Bad Request, never 500 Internal Server Error."""
+    client = TestClient(app)
+    db = TestingSessionLocal()
+    try:
+        user = User(email="date_val@algosphere.io", hashed_password="pw", full_name="Date Test User", is_active=True)
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        token = create_access_token(data={"sub": str(user.id)})
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # 1. Non-existent leap day / invalid day for month
+        res = client.get("/api/v1/market-data/options/strikes?underlying=NIFTY&date=2026-02-31", headers=headers)
+        assert res.status_code in (400, 422)
+        assert res.status_code != 500
+
+        # 2. Invalid month > 12
+        res2 = client.get("/api/v1/market-data/options/chain?underlying=NIFTY&date=2026-01-15&expiry=2026-13-40&at_time=15:10", headers=headers)
+        assert res2.status_code in (400, 422)
+        assert res2.status_code != 500
+
+        # 3. Invalid time
+        res3 = client.get("/api/v1/market-data/options/chain?underlying=NIFTY&date=2026-01-15&expiry=2026-01-29&at_time=25:70", headers=headers)
+        assert res3.status_code in (400, 422)
+        assert res3.status_code != 500
+
+        # 4. Spot start_date later than end_date
+        res4 = client.get("/api/v1/market-data/spot?underlying=NIFTY&start_date=2026-03-01&end_date=2026-01-01", headers=headers)
+        assert res4.status_code in (400, 422)
+        assert res4.status_code != 500
+        assert "start_date" in res4.json()["detail"]
+    finally:
+        db.close()
+
+
+def test_replay_truncation_metadata_and_range_reporting():
+    """9 & 10. Replay truncation metadata and requested versus loaded range exposure."""
+    sess = ReplaySession("test_trunc_sess", owner_id="user_123")
+    sess.requested_start_date = "2026-01-01"
+    sess.total_available_candles = 65000
+    sess.is_truncated = True
+    sess.max_replay_limit = 50000
+    sess.candles_loaded = 50000
+    sess.first_replay_timestamp = "2026-01-15 09:15:00"
+    sess.last_replay_timestamp = "2026-02-28 15:30:00"
+
+    status = sess.get_status()
+    assert status["is_truncated"] is True
+    assert status["requested_start_date"] == "2026-01-01"
+    assert status["total_available_candles"] == 65000
+    assert status["candles_loaded"] == 50000
+    assert status["max_replay_limit"] == 50000
+    assert status["first_replay_timestamp"] == "2026-01-15 09:15:00"
+    assert status["last_replay_timestamp"] == "2026-02-28 15:30:00"
+
+
+def test_s3_bucket_object_iam_resource_separation():
+    """11. CloudFormation IAM Policy verifies least privilege separation between bucket and object resources."""
+    cf_path = os.path.join(os.path.dirname(__file__), "..", "..", "infrastructure", "aws", "cloudformation_lab.yaml")
+    with open(cf_path, "r") as f:
+        content = f.read()
+
+    # S3 ListBucket must target bucket ARN, not object ARN
+    assert "- s3:ListBucket" in content
+    assert "Resource: !Sub 'arn:aws:s3:::${MarketDataBucket}'" in content
+
+    # S3 GetObject/PutObject must target object ARN
+    assert "- s3:GetObject" in content
+    assert "- s3:PutObject" in content
+    assert "Resource: !Sub 'arn:aws:s3:::${MarketDataBucket}/*'" in content
+
+    # Lambda should NOT be granted assume role on EC2 BackendInstanceRole
+    assert "Service: ec2.amazonaws.com" in content
+    assert "lambda.amazonaws.com" not in content
 

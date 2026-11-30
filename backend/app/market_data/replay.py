@@ -22,6 +22,13 @@ class ReplaySession:
         self.current_index: int = 0
         self.subscribers: List[Callable[[MarketQuote], Any]] = []
         self._task: Optional[asyncio.Task] = None
+        self.requested_start_date: Optional[str] = None
+        self.total_available_candles: int = 0
+        self.candles_loaded: int = 0
+        self.is_truncated: bool = False
+        self.max_replay_limit: int = MAX_REPLAY_CANDLES
+        self.first_replay_timestamp: Optional[str] = None
+        self.last_replay_timestamp: Optional[str] = None
 
     def verify_ownership(self, user_id: str) -> bool:
         return self.owner_id == user_id
@@ -29,22 +36,33 @@ class ReplaySession:
     def load_dataset(self, symbol: str, start_date: Optional[str] = None, timeframe: str = "1m"):
         self.current_symbol = symbol
         self.timeframe = timeframe
+        self.requested_start_date = start_date
         raw = ParquetDataReader.load_candles(
             symbol=symbol,
             start_date=start_date,
             timeframe=timeframe
         )
+        self.total_available_candles = len(raw)
+        self.max_replay_limit = MAX_REPLAY_CANDLES
         if len(raw) > MAX_REPLAY_CANDLES:
+            self.is_truncated = True
             logger.warning(
                 f"Replay dataset for {symbol} ({len(raw)} candles) capped to latest {MAX_REPLAY_CANDLES} "
                 f"to prevent unbounded memory growth in real-time replay session {self.session_id}."
             )
             self.candles = raw[-MAX_REPLAY_CANDLES:]
         else:
+            self.is_truncated = False
             self.candles = raw
 
+        self.candles_loaded = len(self.candles)
+        self.first_replay_timestamp = self.candles[0].timestamp if self.candles else None
+        self.last_replay_timestamp = self.candles[-1].timestamp if self.candles else None
         self.current_index = 0
-        logger.info(f"Loaded {len(self.candles)} replay candles for {symbol} ({timeframe}) in session {self.session_id}")
+        logger.info(
+            f"Loaded {self.candles_loaded} replay candles (total available: {self.total_available_candles}, "
+            f"truncated: {self.is_truncated}) for {symbol} ({timeframe}) in session {self.session_id}"
+        )
 
     async def start(self, symbol: str, start_date: Optional[str] = None, speed: float = 2.0, timeframe: str = "1m"):
         await self.stop()
@@ -90,7 +108,14 @@ class ReplaySession:
             "is_paused": self.is_paused,
             "current_index": self.current_index,
             "total_candles": len(self.candles),
-            "progress_pct": round((self.current_index / len(self.candles)) * 100.0, 2) if self.candles else 0.0
+            "progress_pct": round((self.current_index / len(self.candles)) * 100.0, 2) if self.candles else 0.0,
+            "requested_start_date": self.requested_start_date,
+            "first_replay_timestamp": self.first_replay_timestamp,
+            "last_replay_timestamp": self.last_replay_timestamp,
+            "total_available_candles": self.total_available_candles,
+            "candles_loaded": self.candles_loaded,
+            "is_truncated": self.is_truncated,
+            "max_replay_limit": self.max_replay_limit
         }
 
     def subscribe(self, callback: Callable[[MarketQuote], Any]):

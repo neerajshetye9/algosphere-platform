@@ -120,7 +120,21 @@ async def control_replay(
             spd = req.speed or 2.0
             tf = req.timeframe or "1m"
             await replay_manager.start(sym, req.start_date, spd, tf, session_id=session_id, owner_id=current_user.id)
-            return {"status": "started", "session_id": session_id, "symbol": sym, "speed": spd, "timeframe": tf}
+            sess_status = replay_manager.get_status(session_id=session_id, owner_id=current_user.id)
+            return {
+                "status": "started",
+                "session_id": session_id,
+                "symbol": sym,
+                "speed": spd,
+                "timeframe": tf,
+                "requested_start_date": sess_status.get("requested_start_date"),
+                "first_replay_timestamp": sess_status.get("first_replay_timestamp"),
+                "last_replay_timestamp": sess_status.get("last_replay_timestamp"),
+                "total_available_candles": sess_status.get("total_available_candles"),
+                "candles_loaded": sess_status.get("candles_loaded"),
+                "is_truncated": sess_status.get("is_truncated"),
+                "max_replay_limit": sess_status.get("max_replay_limit")
+            }
         elif act == "pause":
             await replay_manager.pause(session_id=session_id, owner_id=current_user.id)
             return {"status": "paused", "session_id": session_id}

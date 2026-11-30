@@ -120,9 +120,34 @@ def test_native_timestamp_and_timezone_streaming(tmp_path):
     provider = DirectFileProvider(file_path)
     candles = ParquetDataReader.load_candles("NATIVE_TS", storage_provider=provider)
     assert len(candles) == 3
+    # Timezone policy: UTC-aware instant is converted to Asia/Kolkata (09:15 UTC -> 14:45 IST)
+    assert candles[0].timestamp == "2026-10-01 14:45:00"
+    assert candles[1].timestamp == "2026-10-01 14:46:00"
+    assert candles[2].timestamp == "2026-10-01 14:47:00"
+
+
+def test_naive_timestamp_preserves_ist_wall_clock(tmp_path):
+    """Naive timestamps from local datasets retain their documented IST wall-clock representation."""
+    dt1 = datetime(2026, 10, 1, 9, 15)
+    dt2 = datetime(2026, 10, 1, 9, 16)
+    data = {
+        "datetime": pa.array([dt1, dt2], type=pa.timestamp("us")),
+        "open": [100.0, 101.0],
+        "high": [105.0, 106.0],
+        "low": [99.0, 100.0],
+        "close": [102.0, 103.0],
+        "volume": [1000, 1100],
+        "open_interest": [0, 0]
+    }
+    table = pa.Table.from_pydict(data)
+    file_path = str(tmp_path / "NAIVE_TS_1m.parquet")
+    pq.write_table(table, file_path)
+
+    provider = DirectFileProvider(file_path)
+    candles = ParquetDataReader.load_candles("NAIVE_TS", storage_provider=provider)
+    assert len(candles) == 2
     assert candles[0].timestamp == "2026-10-01 09:15:00"
     assert candles[1].timestamp == "2026-10-01 09:16:00"
-    assert candles[2].timestamp == "2026-10-01 09:17:00"
 
 
 def test_duplicate_and_invalid_ohlcv_records_handled_correctly(tmp_path):

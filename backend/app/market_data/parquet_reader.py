@@ -1,6 +1,7 @@
 import os
 from abc import ABC, abstractmethod
 from typing import List, Optional, Dict, Tuple, Any, Iterator
+from collections import OrderedDict
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import pyarrow as pa
@@ -232,28 +233,49 @@ class ParquetDataReader:
         if val is None:
             return None
         if isinstance(val, datetime):
-            # Preserve source exchange wall-clock representation without cross-timezone corruption
-            # Do not interpret UTC timestamps as IST or IST timestamps as UTC
+            # Explicit Timezone Policy:
+            # 1. Naive datetimes (e.g. from local FYERS Parquet datasets) are already
+            #    documented exchange wall-clock time (Asia/Kolkata). Retain them as-is.
+            # 2. Timezone-aware datetimes (e.g. UTC timestamp[us, tz=UTC] or Asia/Kolkata):
+            #    Convert represented instant to Asia/Kolkata local exchange time.
             if val.tzinfo is not None:
-                val = val.replace(tzinfo=None)
+                val = val.astimezone(IST_ZONE)
             return val.strftime("%Y-%m-%d %H:%M:%S")
+
         if isinstance(val, str):
             s = val.strip()
             if not s:
                 return None
-            s = s.replace("T", " ")
-            if "+" in s:
-                s = s.split("+")[0]
-            elif "-" in s[10:]:
-                s = s[:10] + s[10:].split("-")[0]
             if s.endswith("Z"):
-                s = s[:-1]
+                try:
+                    dt = datetime.fromisoformat(s[:-1] + "+00:00").astimezone(IST_ZONE)
+                    return dt.strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    pass
+            elif "+" in s:
+                try:
+                    dt = datetime.fromisoformat(s).astimezone(IST_ZONE)
+                    return dt.strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    pass
+            elif len(s) > 10 and "-" in s[10:]:
+                try:
+                    dt = datetime.fromisoformat(s).astimezone(IST_ZONE)
+                    return dt.strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    pass
+
+            s = s.replace("T", " ")
             return s[:19].strip()
+
         s = str(val).strip().replace("T", " ")
-        if "+" in s:
-            s = s.split("+")[0]
-        if s.endswith("Z"):
-            s = s[:-1]
+        if s.endswith("Z") or "+" in s:
+            try:
+                iso_s = (s[:-1] + "+00:00") if s.endswith("Z") else s
+                dt = datetime.fromisoformat(iso_s).astimezone(IST_ZONE)
+                return dt.strftime("%Y-%m-%d %H:%M:%S")
+            except Exception:
+                pass
         return s[:19].strip() if s else None
 
     @classmethod
@@ -302,7 +324,7 @@ class ParquetDataReader:
         end_bound = f"{end_date} 23:59:59" if end_date else None
 
         raw_candles: List[Candle] = []
-        seen_timestamps = set()
+        seen_cache: OrderedDict[str, Tuple[float, float, float, float, float, Optional[float]]] = OrderedDict()
         invalid_count = 0
         last_timestamp = None
         needs_sort = False
@@ -346,9 +368,6 @@ class ParquetDataReader:
                 if end_bound and ts_clean > end_bound:
                     continue
 
-                if ts_clean in seen_timestamps:
-                    continue
-
                 try:
                     o = float(open_col[i].as_py())
                     h = float(high_col[i].as_py())
@@ -378,7 +397,19 @@ class ParquetDataReader:
                         except (ValueError, TypeError):
                             oi_val = None
 
-                seen_timestamps.add(ts_clean)
+                # Bounded sliding window deduplication (O(1) memory)
+                if ts_clean in seen_cache:
+                    existing = seen_cache[ts_clean]
+                    # If identical observation, deduplicate safely
+                    if existing == (o, h, l, c, v, oi_val):
+                        continue
+                    # Else conflicting duplicate within file/stream
+                    logger.warning(f"Conflicting candle at {ts_clean}: existing {existing} vs new {(o, h, l, c, v, oi_val)}")
+                    continue
+
+                seen_cache[ts_clean] = (o, h, l, c, v, oi_val)
+                if len(seen_cache) > 1000:
+                    seen_cache.popitem(last=False)
 
                 if last_timestamp and ts_clean < last_timestamp:
                     needs_sort = True

@@ -110,25 +110,37 @@ During parent directory discovery (`HistoricalDatasetDiscovery.discover_roots`),
 - **Spot Points & Derived Candles:**
   Identical duplicate records (matching timestamp and matching spot price) are idempotently deduplicated. However, if conflicting spot prices appear for the exact same minute timestamp, AlgoSphere immediately raises `SpotDataConflictError` to prevent financial corruption.
 - **Futures Records:**
-  Conflicting OHLCV or open interest records at the exact same minute and expiry raise `FuturesDataConflictError`. Distinct files sharing similar base names are tracked by resolved filesystem paths to avoid silent omission.
+  Duplicate checks compare complete contract observations (`open`, `high`, `low`, `close`, `volume`, `oi`, `symbol`, `expiry`, `timestamp`). Identical observations are safely deduplicated, while any discrepancy in prices, volume, or open interest raises `FuturesDataConflictError` across both materialized (`load_futures`) and streaming (`iter_futures`) execution paths. Distinct files sharing similar base names are tracked by resolved filesystem paths to avoid silent omission.
 
 ---
 
 ## 5. Streaming Iterator Architecture & Memory Safety
 
-To support continuous multi-year backtesting across hundreds of millions of rows (e.g. 201+ million rows across 2024–2026) on memory-constrained systems, AlgoSphere avoids eager in-memory table collection (`read_table()`):
+To support continuous multi-year analysis across hundreds of millions of rows (e.g. 201+ million rows across 2024–2026) on memory-constrained systems, AlgoSphere distinguishes reader iteration from backtest execution:
 
-1. **PyArrow Row-Group & Partition Streaming:**
+1. **PyArrow Row-Group & Partition Streaming (Reader Layer):**
    - `SpotDataReader.iter_points()` and `iter_candles()` stream Parquet row groups sequentially using `pyarrow.parquet.ParquetFile.iter_batches()`.
    - `FuturesDataReader.iter_futures()` processes individual partition files in chronological batches.
    - `OptionsDataReader.iter_contract_bars()` streams monthly partition files one by one.
-2. **Deterministic Bounded Memory:**
-   - Memory usage remains strictly $O(\text{batch\_size})$ rather than $O(\text{dataset\_size})$.
-   - Resampling state maintains running session boundaries per calendar day without buffering multi-month spans in RAM.
+   - Deduplication in iterators utilizes a bounded sliding window cache (`OrderedDict` maxlen 1000), guaranteeing strictly $O(\text{batch\_size})$ auxiliary memory without unboundedly growing timestamp sets.
+   - Higher-timeframe `iter_candles()` streams 1-minute batches and maintains session-anchored bucket state across batches without materializing the dataset in memory.
+2. **Backtesting Memory Behavior (Execution Layer):**
+   - While Parquet reading and reader iteration are genuinely bounded in memory, `BacktestEngine.run()` and `StrategyEvaluator` evaluate vector technical indicators (e.g., numpy-based SMA, EMA, RSI, VWAP) across the active backtest horizon, which requires the complete evaluated candle series in memory.
+   - The platform documents this separation honestly: data readers stream lazily, while backtest evaluation currently operates in-memory.
 
 ---
 
-## 6. Public REST Constraints vs Internal Research / Backtesting Separation
+## 6. Timezone Policy & Normalization Semantics
+
+AlgoSphere implements an explicit, unambiguous timezone policy:
+- **Naive Datetimes (e.g. FYERS Historical Dataset):** Retain their documented `Asia/Kolkata` (IST) exchange wall-clock interpretation without arbitrary hour or minute offsets.
+- **UTC-Aware Datetimes (`timestamp[..., tz=UTC]`):** Converted to `Asia/Kolkata` local exchange time via `.astimezone(ZoneInfo("Asia/Kolkata"))` before session calculations or comparisons (e.g., 09:15 UTC becomes 14:45 IST).
+- **Asia/Kolkata-Aware Datetimes:** Retain local exchange time.
+- **Session-Anchored Resampling:** Fixed at `09:15:00 IST` cash market open, grouped strictly per calendar date.
+
+---
+
+## 7. Public REST Constraints vs Internal Research / Backtesting Separation
 
 To ensure API availability and protect server resources while granting research models unrestricted data access, AlgoSphere strictly decouples public REST queries from internal quantitative workflows:
 
@@ -142,7 +154,7 @@ To ensure API availability and protect server resources while granting research 
 
 ---
 
-## 7. Spot Data Representation (Case B vs Genuine OHLC)
+## 8. Spot Data Representation (Case B vs Genuine OHLC)
 
 In quantitative datasets, spot index feeds fail into two distinct categories:
 - **Case A (Genuine OHLC):** Exchange provides separate trade-level Open, High, Low, and Close prints for each bar.
@@ -160,7 +172,7 @@ The NIFTY 2026 historical spot feed is **Case B**. AlgoSphere models this transp
 
 ---
 
-## 8. Environment Configuration & Setup
+## 9. Environment Configuration & Setup
 
 ### Environment Variable
 
@@ -178,7 +190,7 @@ HISTORICAL_DATA_ROOT=/home/neerajshetye/TY/AWS/Dataset/nifty-1min-2026
 
 ---
 
-## 9. Verification & Provenance
+## 10. Verification & Provenance
 
 ### A. Original Dataset Verifier
 The upstream dataset ships with its native verifier script. From within the extracted dataset directory:
@@ -210,7 +222,7 @@ AlgoSphere provides an integrated CLI tool implementing full parity with the ups
 
 ---
 
-## 10. Authenticated REST API Reference
+## 11. Authenticated REST API Reference
 
 All endpoints are mounted under `/api/v1/market-data` and require a valid Bearer token (`Authorization: Bearer <TOKEN>`).
 
@@ -218,6 +230,7 @@ All endpoints are mounted under `/api/v1/market-data` and require a valid Bearer
 - **Maximum Limit:** `limit` is bounded between 1 and 5000 records (`le=5000`).
 - **Pagination Support:** Endpoints accept `offset: int = 0` for deterministic, gap-free pagination.
 - **Date Window Bounding:** Range queries (`start_date` to `end_date`) cannot exceed **180 days** for minute-level queries, preventing runaway memory allocations. Exceeding windows return HTTP `400 Bad Request`.
+- **Calendar Date Validation:** Validates existing calendar dates (rejects invalid dates e.g. Feb 31, invalid months, or start after end with HTTP 400).
 - **Partition Pushdown:** Single-date queries directly target the specific monthly partition file (`year=YYYY/month=MM/part.parquet`), bypassing unrelated years/months completely.
 
 ### Endpoint Catalog:
@@ -248,18 +261,28 @@ All endpoints are mounted under `/api/v1/market-data` and require a valid Bearer
 
 ---
 
-## 11. Architectural Boundaries
+## 12. Architectural Boundaries & Replay Truncation
 
 - **Historical Data vs. Replay vs. Live:**
   - Historical data endpoints provide analytical REST queries into stored Parquet archives.
   - The Market Replay engine streams historical spot candles chronologically over WebSockets (`/ws/market`) into user-owned sessions with pause/speed controls.
   - Neither feature connects to live broker trade execution APIs.
+- **Replay Truncation Safeguard:**
+  - To prevent unbounded server memory exhaustion across concurrent user sessions, replay dataset size is capped at `MAX_REPLAY_CANDLES = 50,000`.
+  - Truncation is made completely explicit to API consumers via status and start responses:
+    * `is_truncated: bool`
+    * `requested_start_date: Optional[str]`
+    * `first_replay_timestamp: Optional[str]`
+    * `last_replay_timestamp: Optional[str]`
+    * `total_available_candles: int`
+    * `candles_loaded: int`
+    * `max_replay_limit: int` (50,000)
 - **Options Backtesting Boundary:**
   - Single-instrument spot strategies can target historical `NIFTY` spot candles via `ParquetDataReader.load_candles("NIFTY")`.
   - Multi-leg options execution simulation (delta hedging, auto-assignment, margin, complex spreads) is partitioned for a dedicated future options-engine milestone. Contract-level historical data and Greeks are fully exposed for quantitative research.
 
 ---
 
-## 12. Terms of Use & Licensing Notice
+## 13. Terms of Use & Licensing Notice
 
 The dataset is governed by `TERMS.md` and provided strictly for educational and non-commercial algorithmic trading research. AlgoSphere does not redistribute, mirror, or expose the underlying Parquet files publicly. All API endpoints require authenticated user sessions. Server filesystem paths are strictly redacted (`location`) to preserve infrastructure privacy.

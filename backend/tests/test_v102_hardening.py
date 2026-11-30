@@ -467,8 +467,9 @@ def test_parquet_batch_streaming_with_native_timestamps():
 
     candles = ParquetDataReader.load_candles("TEST_TS", storage_provider=NativeTimestampProvider())
     assert len(candles) == 2
-    assert candles[0].timestamp == "2026-10-01 09:15:00"
-    assert candles[1].timestamp == "2026-10-01 09:16:00"
+    # Timezone policy: UTC-aware timestamps convert to Asia/Kolkata (+05:30)
+    assert candles[0].timestamp == "2026-10-01 14:45:00"
+    assert candles[1].timestamp == "2026-10-01 14:46:00"
 
 
 def test_sharpe_ratio_computation_with_empty_trades_list():

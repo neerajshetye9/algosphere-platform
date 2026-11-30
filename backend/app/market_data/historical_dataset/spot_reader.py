@@ -1,5 +1,6 @@
 import os
 from typing import List, Optional, Tuple, Union, Iterator, Dict
+from collections import OrderedDict
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 import polars as pl
@@ -37,6 +38,12 @@ class HistoricalSpotReader:
     def _get_spot_files(self, start_date: Optional[date] = None, end_date: Optional[date] = None) -> List[str]:
         """Resolves existing spot_1min.parquet files across discovered roots, deduplicating by real path."""
         matching_roots = self.discovery.get_roots_for_date_range(self.underlying, start_date, end_date)
+        # Ensure chronological ordering across child roots
+        def root_sort_key(r: DatasetRoot):
+            years = r.get_years(self.underlying)
+            return (min(years) if years else 9999, r.name)
+        matching_roots = sorted(matching_roots, key=root_sort_key)
+
         seen_realpaths = set()
         files = []
         for r in matching_roots:
@@ -165,7 +172,7 @@ class HistoricalSpotReader:
         if not files:
             return
 
-        seen_timestamps = set()
+        seen_cache: OrderedDict[str, float] = OrderedDict()
         current_batch: List[SpotPointItem] = []
 
         # Iterate file by file in chronological order
@@ -188,19 +195,33 @@ class HistoricalSpotReader:
                     if e_d and row_date and row_date > e_d:
                         continue
 
-                    ts_key = raw_ts.isoformat() if hasattr(raw_ts, "isoformat") else str(raw_ts)
-                    if ts_key in seen_timestamps:
+                    raw_price = spot_col[i].as_py()
+                    if raw_price is None:
                         continue
-                    seen_timestamps.add(ts_key)
+                    price = round(float(raw_price), 2)
 
-                    price = spot_col[i].as_py()
-                    if price is None:
-                        continue
+                    ts_key = raw_ts.isoformat() if hasattr(raw_ts, "isoformat") else str(raw_ts)
+
+                    # Bounded sliding window deduplication & conflict detection (O(1) auxiliary memory)
+                    if ts_key in seen_cache:
+                        existing_price = seen_cache[ts_key]
+                        if abs(existing_price - price) < 1e-4:
+                            # Identical duplicate: skip safely
+                            continue
+                        # Conflicting price at identical timestamp!
+                        raise SpotDataConflictError(
+                            f"Conflicting spot observations at {ts_key}: prices {[existing_price, price]}. "
+                            f"Data integrity requires identical observation consensus."
+                        )
+
+                    seen_cache[ts_key] = price
+                    if len(seen_cache) > 1000:
+                        seen_cache.popitem(last=False)
 
                     current_batch.append(
                         SpotPointItem(
                             timestamp=ts_key,
-                            spot=round(float(price), 2),
+                            spot=price,
                             is_point=True
                         )
                     )
@@ -352,7 +373,88 @@ class HistoricalSpotReader:
                 ]
                 yield candle_batch
         else:
-            candles = self.get_candles(start_date=start_date, end_date=end_date, timeframe=timeframe, limit=None)
-            total = len(candles)
-            for i in range(0, total, batch_size):
-                yield candles[i:i + batch_size]
+            minutes_map = {
+                "3m": 3, "5m": 5, "15m": 15, "30m": 30,
+                "1h": 60, "1d": 1440, "d": 1440
+            }
+            interval_min = minutes_map.get(tf, 5)
+
+            # Bounded streaming session-anchored resampling across batches (O(batch_size) memory)
+            current_bucket_key: Optional[str] = None
+            current_bucket_ts: Optional[str] = None
+            cur_open: Optional[float] = None
+            cur_high: Optional[float] = None
+            cur_low: Optional[float] = None
+            cur_close: Optional[float] = None
+            current_candle_batch: List[Candle] = []
+
+            for point_batch in self.iter_points(start_date=start_date, end_date=end_date, batch_size=batch_size):
+                for p in point_batch:
+                    ts_str = p.timestamp
+                    try:
+                        dt = datetime.fromisoformat(ts_str)
+                    except Exception:
+                        dt = datetime.strptime(ts_str[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+
+                    date_str = dt.strftime("%Y-%m-%d")
+                    if interval_min >= 1440:
+                        bucket_key = date_str
+                        bucket_ts = f"{date_str}T09:15:00"
+                    else:
+                        mod = dt.hour * 60 + dt.minute
+                        if mod >= SESSION_OPEN_MINUTES:
+                            b_idx = (mod - SESSION_OPEN_MINUTES) // interval_min
+                            b_start = SESSION_OPEN_MINUTES + (b_idx * interval_min)
+                        else:
+                            b_idx = mod // interval_min
+                            b_start = b_idx * interval_min
+                        hh, mm = divmod(b_start, 60)
+                        bucket_key = f"{date_str} {hh:02d}:{mm:02d}:00"
+                        bucket_ts = f"{date_str}T{hh:02d}:{mm:02d}:00"
+
+                    if bucket_key == current_bucket_key:
+                        cur_high = max(cur_high, p.spot)
+                        cur_low = min(cur_low, p.spot)
+                        cur_close = p.spot
+                    else:
+                        if current_bucket_key is not None:
+                            # Emit completed candle
+                            current_candle_batch.append(
+                                Candle(
+                                    timestamp=current_bucket_ts,
+                                    open=cur_open,
+                                    high=cur_high,
+                                    low=cur_low,
+                                    close=cur_close,
+                                    volume=0.0,
+                                    open_interest=None,
+                                    is_derived=True
+                                )
+                            )
+                            if len(current_candle_batch) >= batch_size:
+                                yield current_candle_batch
+                                current_candle_batch = []
+
+                        current_bucket_key = bucket_key
+                        current_bucket_ts = ts_str if interval_min < 1440 else bucket_ts
+                        cur_open = p.spot
+                        cur_high = p.spot
+                        cur_low = p.spot
+                        cur_close = p.spot
+
+            if current_bucket_key is not None:
+                current_candle_batch.append(
+                    Candle(
+                        timestamp=current_bucket_ts,
+                        open=cur_open,
+                        high=cur_high,
+                        low=cur_low,
+                        close=cur_close,
+                        volume=0.0,
+                        open_interest=None,
+                        is_derived=True
+                    )
+                )
+
+            if current_candle_batch:
+                yield current_candle_batch

@@ -2,6 +2,7 @@ import os
 import re
 import glob
 from typing import List, Optional, Tuple, Dict, Any, Union, Iterator
+from collections import OrderedDict
 from datetime import datetime, date
 import polars as pl
 import pyarrow.parquet as pq
@@ -299,8 +300,14 @@ class HistoricalOptionsReader:
             raise ValueError(f"Invalid strike price {strike}. Must be positive.")
 
         matching_roots = self.discovery.get_roots_for_date_range(self.underlying, start_date, end_date)
-        # Collect relevant partition files sorted chronologically
+        def root_sort_key(r: DatasetRoot):
+            years = r.get_years(self.underlying)
+            return (min(years) if years else 9999, r.name)
+        matching_roots = sorted(matching_roots, key=root_sort_key)
+
+        # Collect relevant partition files sorted chronologically, deduplicating by real path
         candidate_files = []
+        seen_realpaths = set()
         for r in matching_roots:
             for y, m in r.discover_partitions(self.underlying):
                 if start_date and (y < start_date.year or (y == start_date.year and m < start_date.month)):
@@ -316,10 +323,14 @@ class HistoricalOptionsReader:
                     "part.parquet"
                 )
                 if os.path.exists(p):
-                    candidate_files.append((y, m, p))
+                    rp = os.path.realpath(p)
+                    if rp not in seen_realpaths:
+                        seen_realpaths.add(rp)
+                        candidate_files.append((y, m, p))
 
         candidate_files.sort(key=lambda t: (t[0], t[1]))
         current_batch: List[OptionContractBar] = []
+        seen_cache: OrderedDict[str, float] = OrderedDict()
 
         for _, _, p in candidate_files:
             q = (
@@ -341,6 +352,13 @@ class HistoricalOptionsReader:
 
             bars = self._rows_to_bars(df)
             for bar in bars:
+                # Bounded sliding window deduplication across partition boundary
+                if bar.timestamp in seen_cache:
+                    continue
+                seen_cache[bar.timestamp] = bar.close
+                if len(seen_cache) > 1000:
+                    seen_cache.popitem(last=False)
+
                 current_batch.append(bar)
                 if len(current_batch) >= batch_size:
                     yield current_batch
