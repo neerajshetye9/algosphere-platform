@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef } from 'react';
-import { createChart, ColorType, IChartApi, ISeriesApi } from 'lightweight-charts';
+import { createChart, ColorType, IChartApi, ISeriesApi, TickMarkType, Time } from 'lightweight-charts';
 
 interface Candle {
   timestamp: string;
@@ -10,6 +10,7 @@ interface Candle {
   low: number;
   close: number;
   volume: number;
+  is_derived?: boolean;
 }
 
 interface TradingChartProps {
@@ -20,6 +21,30 @@ interface TradingChartProps {
 }
 
 const OVERLAY_COLORS: Record<string, string> = { 'EMA 9': '#f59e0b', 'EMA 21': '#a78bfa', 'SMA 20': '#38bdf8', 'VWAP': '#f472b6' };
+
+function toChartTimestamp(value: string): number {
+  const normalized = value.trim().replace(' ', 'T');
+  const hasOffset = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(normalized);
+  if (hasOffset) return Math.floor(Date.parse(normalized) / 1000);
+  const match = normalized.match(/^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2}))?)?/);
+  if (!match) return Math.floor(Date.parse(normalized) / 1000);
+  const [, year, month, day, hour = '0', minute = '0', second = '0'] = match;
+  // Dataset timestamps without offsets are exchange wall time (Asia/Kolkata).
+  return Math.floor((Date.UTC(+year, +month - 1, +day, +hour, +minute, +second) - (5.5 * 60 * 60 * 1000)) / 1000);
+}
+
+function formatIstTick(time: Time, tickType: TickMarkType): string | null {
+  if (typeof time !== 'number') return null;
+  const date = new Date(time * 1000);
+  const opts: Intl.DateTimeFormatOptions = tickType === TickMarkType.Year
+    ? { year: 'numeric' }
+    : tickType === TickMarkType.Month
+      ? { month: 'short', year: '2-digit' }
+      : tickType === TickMarkType.DayOfMonth
+        ? { day: '2-digit', month: 'short' }
+        : { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' };
+  return new Intl.DateTimeFormat('en-IN', { ...opts, timeZone: 'Asia/Kolkata' }).format(date);
+}
 
 export default function TradingChart({ candles, symbol, timeframe, overlays = [] }: TradingChartProps) {
   const chartContainerRef = useRef<HTMLDivElement>(null);
@@ -55,6 +80,7 @@ export default function TradingChart({ candles, symbol, timeframe, overlays = []
         borderColor: '#2A3040',
         timeVisible: true,
         secondsVisible: false,
+        tickMarkFormatter: formatIstTick,
       },
     });
 
@@ -109,7 +135,7 @@ export default function TradingChart({ candles, symbol, timeframe, overlays = []
     // Format candle timestamps for Lightweight Charts (supports UNIX timestamps or YYYY-MM-DD)
     const formattedCandles = candles.map((c) => {
       // Parse timestamp string to seconds
-      const timeSec = Math.floor(new Date(c.timestamp.replace(' ', 'T')).getTime() / 1000);
+      const timeSec = toChartTimestamp(c.timestamp);
       return {
         time: (isNaN(timeSec) ? c.timestamp.split(' ')[0] : timeSec) as any,
         open: c.open,
@@ -120,7 +146,7 @@ export default function TradingChart({ candles, symbol, timeframe, overlays = []
     });
 
     const formattedVolume = candles.map((c) => {
-      const timeSec = Math.floor(new Date(c.timestamp.replace(' ', 'T')).getTime() / 1000);
+      const timeSec = toChartTimestamp(c.timestamp);
       return {
         time: (isNaN(timeSec) ? c.timestamp.split(' ')[0] : timeSec) as any,
         value: c.volume,
@@ -131,6 +157,7 @@ export default function TradingChart({ candles, symbol, timeframe, overlays = []
     try {
       candleSeriesRef.current.setData(formattedCandles);
       volumeSeriesRef.current.setData(formattedVolume);
+      volumeSeriesRef.current.applyOptions({ visible: candles.some((c) => c.volume > 0) });
       chartRef.current?.timeScale().fitContent();
     } catch (e) {
       console.warn('Error rendering candles in chart', e);
@@ -140,7 +167,7 @@ export default function TradingChart({ candles, symbol, timeframe, overlays = []
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart || candles.length === 0) return;
-    const times = candles.map((c) => Math.floor(new Date(c.timestamp.replace(' ', 'T')).getTime() / 1000));
+    const times = candles.map((c) => toChartTimestamp(c.timestamp));
     const close = candles.map((c) => c.close);
     const wanted = new Set(overlays);
     overlaySeriesRef.current.forEach((series, key) => {
@@ -182,7 +209,7 @@ export default function TradingChart({ candles, symbol, timeframe, overlays = []
         <div className="flex items-center space-x-2">
           <span className="font-semibold text-white tracking-wide">{symbol}</span>
           <span className="px-1.5 py-0.5 rounded bg-[#2A3040] text-gray-300 uppercase font-mono">{timeframe}</span>
-          <span className="text-gray-400">HISTORICAL DATA · {candles.length} BARS</span>
+          <span className="text-gray-400">{candles.some((c) => c.is_derived) ? 'NIFTY SPOT · DERIVED OHLC' : 'HISTORICAL OHLC'} · {candles.length.toLocaleString('en-IN')} BARS · IST</span>
         </div>
         {candles.length > 0 && (
           <div className="hidden sm:flex items-center space-x-4 font-mono text-gray-300">
@@ -190,6 +217,7 @@ export default function TradingChart({ candles, symbol, timeframe, overlays = []
             <span>H: <span className="text-emerald-400">{candles[candles.length - 1].high}</span></span>
             <span>L: <span className="text-rose-400">{candles[candles.length - 1].low}</span></span>
             <span>C: <span className="text-white">{candles[candles.length - 1].close}</span></span>
+            <span>{new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }).format(new Date(toChartTimestamp(candles[candles.length - 1].timestamp) * 1000))} IST</span>
           </div>
         )}
       </div>

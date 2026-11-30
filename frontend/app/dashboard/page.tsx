@@ -15,6 +15,11 @@ export default function DashboardPage() {
   const [instruments, setInstruments] = useState<any[]>([]);
   const [selectedSymbol, setSelectedSymbol] = useState<string>('NIFTY50');
   const [timeframe, setTimeframe] = useState<string>('5m');
+  const [chartRange, setChartRange] = useState<'recent' | '2024' | '2025' | '2026' | 'all' | 'custom'>('recent');
+  const [startDate, setStartDate] = useState('2024-01-01');
+  const [endDate, setEndDate] = useState('2026-10-23');
+  const [customStart, setCustomStart] = useState('2024-01-01');
+  const [customEnd, setCustomEnd] = useState('2026-10-23');
   const [overlays, setOverlays] = useState<string[]>(['EMA 9', 'EMA 21']);
   const [candles, setCandles] = useState<any[]>([]);
   const [quotes, setQuotes] = useState<Record<string, any>>({});
@@ -82,16 +87,46 @@ export default function DashboardPage() {
   useEffect(() => {
     setLoadingChart(true);
     setChartError(null);
-    api.getCandles(selectedSymbol, timeframe, undefined, undefined, 300)
+    let active = true;
+    const windows: Record<string, [string, string]> = {
+      '2024': ['2024-01-01', '2024-12-31'],
+      '2025': ['2025-01-01', '2025-12-31'],
+      '2026': ['2026-01-01', '2026-10-23'],
+      all: ['2024-01-01', '2026-10-23'],
+    };
+    const window = chartRange === 'custom' ? [startDate, endDate] as [string, string] : windows[chartRange];
+    const limit = chartRange === 'recent' ? 300 : chartRange === 'all' ? 300000 : 100000;
+    api.getCandles(selectedSymbol, timeframe, window?.[0], window?.[1], limit)
       .then((data) => {
-        setCandles(data);
+        if (active) setCandles(data);
       })
       .catch((e) => {
-        setCandles([]);
-        setChartError(e.message || 'Could not load market data.');
+        if (active) {
+          setCandles([]);
+          setChartError(e.message || 'Could not load market data.');
+        }
       })
-      .finally(() => setLoadingChart(false));
-  }, [selectedSymbol, timeframe]);
+      .finally(() => { if (active) setLoadingChart(false); });
+    return () => { active = false; };
+  }, [selectedSymbol, timeframe, chartRange, startDate, endDate]);
+
+  const chooseRange = (range: 'recent' | '2024' | '2025' | '2026' | 'all') => {
+    setChartRange(range);
+    if (range === '2024') { setStartDate('2024-01-01'); setEndDate('2024-12-31'); }
+    if (range === '2025') { setStartDate('2025-01-01'); setEndDate('2025-12-31'); }
+    if (range === '2026') { setStartDate('2026-01-01'); setEndDate('2026-10-23'); }
+    if (range === 'all') { setStartDate('2024-01-01'); setEndDate('2026-10-23'); }
+  };
+
+  const applyCustomRange = () => {
+    if (!customStart || !customEnd || customStart > customEnd) {
+      setChartError('Choose a valid date range where the start is before the end.');
+      return;
+    }
+    setStartDate(customStart);
+    setEndDate(customEnd);
+    setChartRange('custom');
+  };
 
   const refreshUserData = () => {
     if (getAuthToken()) {
@@ -284,12 +319,28 @@ export default function DashboardPage() {
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-[#252d3b] bg-[#11151d] px-3 py-2.5 text-[11px]">
             <span className="mr-1 font-semibold uppercase tracking-wide text-gray-400">Overlays</span>
             {['EMA 9', 'EMA 21', 'SMA 20', 'VWAP'].map((overlay) => (
-              <label key={overlay} className="flex cursor-pointer items-center gap-1.5 text-gray-300">
-                <input type="checkbox" checked={overlays.includes(overlay)} onChange={(e) => setOverlays((prev) => e.target.checked ? [...prev, overlay] : prev.filter((x) => x !== overlay))} className="accent-blue-500" />
+              <label key={overlay} title={overlay === 'VWAP' && !candles.some((c) => c.volume > 0) ? 'VWAP requires volume, which is not present in NIFTY spot point data.' : undefined} className={`flex items-center gap-1.5 ${overlay === 'VWAP' && !candles.some((c) => c.volume > 0) ? 'cursor-not-allowed text-gray-600' : 'cursor-pointer text-gray-300'}`}>
+                <input type="checkbox" disabled={overlay === 'VWAP' && !candles.some((c) => c.volume > 0)} checked={overlays.includes(overlay)} onChange={(e) => setOverlays((prev) => e.target.checked ? [...prev, overlay] : prev.filter((x) => x !== overlay))} className="accent-blue-500" />
                 {overlay}
               </label>
             ))}
             <span className="ml-auto hidden text-gray-500 sm:inline">Studies are calculated on the selected bars</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#252d3b] bg-[#11151d] px-3 py-2.5">
+            <span className="mr-1 text-[10px] font-bold uppercase tracking-wider text-gray-500">History</span>
+            {([
+              ['recent', 'Recent'], ['2024', '2024'], ['2025', '2025'], ['2026', '2026'], ['all', 'All data'],
+            ] as const).map(([key, label]) => (
+              <button key={key} type="button" onClick={() => chooseRange(key)} className={`rounded-md px-2.5 py-1.5 text-[11px] font-semibold transition ${chartRange === key ? 'bg-blue-600/20 text-blue-300 ring-1 ring-blue-500/30' : 'text-gray-400 hover:bg-[#202938] hover:text-gray-100'}`}>{label}</button>
+            ))}
+            <div className="ml-auto flex flex-wrap items-center gap-2 border-l border-[#252d3b] pl-2">
+              <input aria-label="Start date" type="date" min="2024-01-01" max="2026-10-23" value={customStart} onChange={(e) => setCustomStart(e.target.value)} className="rounded border border-[#303a4c] bg-[#0b0e14] px-2 py-1.5 text-[10px] text-gray-300" />
+              <span className="text-gray-600">to</span>
+              <input aria-label="End date" type="date" min="2024-01-01" max="2026-10-23" value={customEnd} onChange={(e) => setCustomEnd(e.target.value)} className="rounded border border-[#303a4c] bg-[#0b0e14] px-2 py-1.5 text-[10px] text-gray-300" />
+              <button type="button" onClick={applyCustomRange} className="rounded-md bg-[#273246] px-3 py-1.5 text-[10px] font-semibold text-gray-200 hover:bg-[#34435d]">Load range</button>
+            </div>
+            <span className="basis-full text-[10px] text-gray-600">NIFTY spot coverage: Jan 2024 – Oct 23, 2026 · timestamps shown in IST</span>
           </div>
 
           {/* Interactive TradingView Chart */}

@@ -5,13 +5,22 @@ from backend.app.schemas.schemas import BacktestTradeSchema, EquityPoint
 
 # Standard trading periods per year (NSE: 375 mins/day, 252 trading days/year)
 PERIODS_PER_YEAR = {
+    # Session-anchored bars include a final partial candle where the interval
+    # does not divide the 375-minute NSE cash session evenly.
     "1m": 252 * 375,        # 94,500
-    "3m": int(252 * 125),   # 31,500
+    "2m": 252 * 188,        # 47,376
+    "3m": 252 * 125,        # 31,500
     "5m": 252 * 75,         # 18,900
+    "10m": 252 * 38,        # 9,576
     "15m": 252 * 25,        # 6,300
-    "30m": int(252 * 12.5), # 3,150
-    "1h": int(252 * 6.25),  # 1,575
+    "30m": 252 * 13,        # 3,276
+    "45m": 252 * 9,         # 2,268
+    "1h": 252 * 7,          # 1,764
+    "4h": 252 * 2,          # 504
     "1d": 252,              # 252
+    "1w": 52,
+    "1mo": 12,
+    "1y": 1,
 }
 
 
