@@ -331,8 +331,8 @@ class ParquetDataReader:
         tf = timeframe.lower()
         is_1m = tf in ["1m", "1min"]
         minutes_map = {
-            "3m": 3, "5m": 5, "15m": 15, "30m": 30,
-            "1h": 60, "1d": 1440
+            "2m": 2, "3m": 3, "5m": 5, "10m": 10, "15m": 15,
+            "30m": 30, "45m": 45, "1h": 60, "4h": 240, "1d": 1440
         }
         interval_min = minutes_map.get(tf, 5) if not is_1m else 1
         SESSION_OPEN_MINUTES = 9 * 60 + 15
@@ -453,6 +453,16 @@ class ParquetDataReader:
                     if tf == "1d":
                         bucket_key = date_part
                         bucket_ts = f"{date_part} 09:15:00"
+                    elif tf in ("1w", "1mo", "1y"):
+                        dt = datetime.strptime(date_part, "%Y-%m-%d")
+                        if tf == "1w":
+                            start = dt - timedelta(days=dt.weekday())
+                        elif tf == "1mo":
+                            start = dt.replace(day=1)
+                        else:
+                            start = dt.replace(month=1, day=1)
+                        bucket_key = f"{tf}_{start:%Y-%m-%d}"
+                        bucket_ts = f"{start:%Y-%m-%d} 09:15:00"
                     else:
                         try:
                             dt = datetime.strptime(ts_clean[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
@@ -613,8 +623,8 @@ class ParquetDataReader:
             return candles
 
         minutes_map = {
-            "3m": 3, "5m": 5, "15m": 15, "30m": 30,
-            "1h": 60, "1d": 1440
+            "2m": 2, "3m": 3, "5m": 5, "10m": 10, "15m": 15,
+            "30m": 30, "45m": 45, "1h": 60, "4h": 240, "1d": 1440
         }
         interval = minutes_map.get(tf, 5)
 
@@ -629,6 +639,15 @@ class ParquetDataReader:
 
             if tf == "1d":
                 bucket_key = date_part
+            elif tf in ("1w", "1mo", "1y"):
+                dt = datetime.strptime(date_part, "%Y-%m-%d")
+                if tf == "1w":
+                    start = dt - timedelta(days=dt.weekday())
+                elif tf == "1mo":
+                    start = dt.replace(day=1)
+                else:
+                    start = dt.replace(month=1, day=1)
+                bucket_key = f"{tf}_{start:%Y-%m-%d}"
             else:
                 try:
                     dt = datetime.strptime(ts_str[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
@@ -666,6 +685,8 @@ class ParquetDataReader:
             # Format clean timestamp for resampled bar
             if tf == "1d":
                 c_timestamp = f"{bucket_key} 09:15:00"
+            elif tf in ("1w", "1mo", "1y"):
+                c_timestamp = f"{bucket_key.split('_', 1)[1]} 09:15:00"
             elif "_" in bucket_key:
                 d_part, time_part = bucket_key.split("_")
                 c_timestamp = f"{d_part} {time_part}:00"

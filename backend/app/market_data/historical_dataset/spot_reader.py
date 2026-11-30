@@ -359,10 +359,13 @@ class HistoricalSpotReader:
             ])
         else:
             minutes_map = {
-                "3m": 3, "5m": 5, "15m": 15, "30m": 30,
-                "1h": 60, "1d": 1440, "d": 1440
+                "2m": 2, "3m": 3, "5m": 5, "10m": 10, "15m": 15,
+                "30m": 30, "45m": 45, "1h": 60, "4h": 240,
+                "1d": 1440, "d": 1440
             }
             interval_min = minutes_map.get(tf, 5)
+            if tf in ("1w", "1mo", "1y"):
+                interval_min = 1440
 
             # Session-anchored per-date resampling
             rows = []
@@ -375,7 +378,10 @@ class HistoricalSpotReader:
             grouped: Dict[str, List[Tuple[datetime, float]]] = {}
             for dt, p in rows:
                 date_str = dt.strftime("%Y-%m-%d")
-                if interval_min >= 1440:
+                if tf in ("1w", "1mo", "1y"):
+                    start = dt - timedelta(days=dt.weekday()) if tf == "1w" else (dt.replace(day=1) if tf == "1mo" else dt.replace(month=1, day=1))
+                    bucket_key = start.strftime("%Y-%m-%d")
+                elif interval_min >= 1440:
                     bucket_key = date_str
                 else:
                     mod = dt.hour * 60 + dt.minute
@@ -397,7 +403,7 @@ class HistoricalSpotReader:
                 pts = grouped[bucket_key]
                 prices = [p for _, p in pts]
                 # Canonical session-anchored bucket boundary timestamp
-                if interval_min >= 1440:
+                if interval_min >= 1440 or tf in ("1w", "1mo", "1y"):
                     ts_formatted = f"{bucket_key}T09:15:00"
                 else:
                     ts_formatted = bucket_key.replace(" ", "T")
@@ -474,10 +480,13 @@ class HistoricalSpotReader:
                 yield candle_batch
         else:
             minutes_map = {
-                "3m": 3, "5m": 5, "15m": 15, "30m": 30,
-                "1h": 60, "1d": 1440, "d": 1440
+                "2m": 2, "3m": 3, "5m": 5, "10m": 10, "15m": 15,
+                "30m": 30, "45m": 45, "1h": 60, "4h": 240,
+                "1d": 1440, "d": 1440
             }
             interval_min = minutes_map.get(tf, 5)
+            if tf in ("1w", "1mo", "1y"):
+                interval_min = 1440
 
             # Bounded streaming session-anchored resampling across batches (O(batch_size) memory)
             current_bucket_key: Optional[str] = None
@@ -497,7 +506,11 @@ class HistoricalSpotReader:
                         dt = datetime.strptime(ts_str[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
 
                     date_str = dt.strftime("%Y-%m-%d")
-                    if interval_min >= 1440:
+                    if tf in ("1w", "1mo", "1y"):
+                        start = dt - timedelta(days=dt.weekday()) if tf == "1w" else (dt.replace(day=1) if tf == "1mo" else dt.replace(month=1, day=1))
+                        bucket_key = start.strftime("%Y-%m-%d")
+                        bucket_ts = f"{bucket_key}T09:15:00"
+                    elif interval_min >= 1440:
                         bucket_key = date_str
                         bucket_ts = f"{date_str}T09:15:00"
                     else:

@@ -15,6 +15,7 @@ export default function DashboardPage() {
   const [instruments, setInstruments] = useState<any[]>([]);
   const [selectedSymbol, setSelectedSymbol] = useState<string>('NIFTY50');
   const [timeframe, setTimeframe] = useState<string>('5m');
+  const [overlays, setOverlays] = useState<string[]>(['EMA 9', 'EMA 21']);
   const [candles, setCandles] = useState<any[]>([]);
   const [quotes, setQuotes] = useState<Record<string, any>>({});
   const [portfolio, setPortfolio] = useState<any>(null);
@@ -223,7 +224,7 @@ export default function DashboardPage() {
             
             {/* Timeframe selector */}
             <div className="flex items-center space-x-1">
-              {(['1m', '5m', '15m', '30m', '1h', '1d'] as const).map((tf) => (
+              {(['1m', '2m', '3m', '5m', '10m', '15m', '30m', '45m', '1h', '4h', '1d', '1w', '1mo', '1y'] as const).map((tf) => (
                 <button
                   key={tf}
                   onClick={() => setTimeframe(tf)}
@@ -263,6 +264,17 @@ export default function DashboardPage() {
             </div>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#2A3040] bg-[#151922] px-3 py-2 text-[11px]">
+            <span className="mr-1 font-semibold uppercase tracking-wide text-gray-400">Overlays</span>
+            {['EMA 9', 'EMA 21', 'SMA 20', 'VWAP'].map((overlay) => (
+              <label key={overlay} className="flex cursor-pointer items-center gap-1.5 text-gray-300">
+                <input type="checkbox" checked={overlays.includes(overlay)} onChange={(e) => setOverlays((prev) => e.target.checked ? [...prev, overlay] : prev.filter((x) => x !== overlay))} className="accent-blue-500" />
+                {overlay}
+              </label>
+            ))}
+            <span className="ml-auto text-gray-500">More studies can be added through the indicator engine.</span>
+          </div>
+
           {/* Interactive TradingView Chart */}
           <div className="flex-1 min-h-[420px]">
             {loadingChart ? (
@@ -275,6 +287,7 @@ export default function DashboardPage() {
                 candles={candles}
                 symbol={selectedSymbol}
                 timeframe={timeframe}
+                overlays={overlays}
               />
             )}
           </div>
