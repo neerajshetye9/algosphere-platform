@@ -25,6 +25,7 @@ export default function DashboardPage() {
   const [isOrderModalOpen, setIsOrderModalOpen] = useState(false);
   const [orderModalSide, setOrderModalSide] = useState<'BUY' | 'SELL'>('BUY');
   const [loadingChart, setLoadingChart] = useState(false);
+  const [chartError, setChartError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
 
   // 1. Initial Data Fetch
@@ -80,11 +81,15 @@ export default function DashboardPage() {
   // 2. Fetch Candles on symbol or timeframe change
   useEffect(() => {
     setLoadingChart(true);
+    setChartError(null);
     api.getCandles(selectedSymbol, timeframe, undefined, undefined, 300)
       .then((data) => {
         setCandles(data);
       })
-      .catch((e) => console.error(e))
+      .catch((e) => {
+        setCandles([]);
+        setChartError(e.message || 'Could not load market data.');
+      })
       .finally(() => setLoadingChart(false));
   }, [selectedSymbol, timeframe]);
 
@@ -109,10 +114,22 @@ export default function DashboardPage() {
   );
 
   return (
-    <div className="max-w-7xl mx-auto px-2 sm:px-4 lg:px-6 py-3 space-y-3">
+    <div className="mx-auto w-full max-w-[1680px] space-y-4 px-3 py-4 sm:px-5 lg:px-7">
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-[#252d3b] pb-4">
+        <div>
+          <div className="mb-1 flex items-center gap-2 text-[10px] font-bold uppercase tracking-[0.2em] text-blue-400"><span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> Research terminal</div>
+          <h1 className="text-xl font-semibold tracking-tight text-white sm:text-2xl">Markets <span className="text-gray-500">/</span> {selectedSymbol}</h1>
+          <p className="mt-1 text-xs text-gray-500">Historical analysis · Indian exchange time · paper execution only</p>
+        </div>
+        <div className="flex items-center gap-5 rounded-lg border border-[#252d3b] bg-[#11151d] px-4 py-2.5">
+          <div><div className="text-[9px] font-semibold uppercase tracking-wider text-gray-500">Virtual buying power</div><div className="mt-0.5 font-mono text-sm font-semibold text-emerald-400">₹{Number(portfolio?.available_cash ?? 1000000).toLocaleString('en-IN', { maximumFractionDigits: 0 })}</div></div>
+          <div className="h-8 w-px bg-[#252d3b]" />
+          <div><div className="text-[9px] font-semibold uppercase tracking-wider text-gray-500">Session</div><div className="mt-0.5 flex items-center gap-1.5 text-xs font-medium text-gray-200"><span className="h-1.5 w-1.5 rounded-full bg-amber-400" /> Historical</div></div>
+        </div>
+      </div>
       
       {/* Top Ticker Bar */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2">
+      <div className="flex gap-2 overflow-x-auto pb-1 [scrollbar-width:thin]">
         {instruments.slice(0, 8).map((inst) => {
           const q = quotes[inst.symbol];
           const isSelected = inst.symbol === selectedSymbol;
@@ -121,7 +138,7 @@ export default function DashboardPage() {
             <button
               key={inst.symbol}
               onClick={() => setSelectedSymbol(inst.symbol)}
-              className={`p-2 rounded-lg border text-left transition ${
+              className={`min-w-[142px] flex-1 rounded-lg border px-3 py-2 text-left transition ${
                 isSelected
                   ? 'bg-blue-600/15 border-blue-500/50 shadow-md'
                   : 'bg-[#151922] border-[#2A3040] hover:bg-[#1E2430]'
@@ -151,10 +168,10 @@ export default function DashboardPage() {
       </div>
 
       {/* Main Terminal Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-4 gap-3">
+      <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-[250px_minmax(0,1fr)]">
         
         {/* Left Column: Watchlist & Search (Desktop 1 col, Mobile full) */}
-        <div className="lg:col-span-1 bg-[#151922] border border-[#2A3040] rounded-lg p-3 flex flex-col h-[400px] lg:h-[620px]">
+        <div className="flex h-[330px] flex-col rounded-lg border border-[#252d3b] bg-[#11151d] p-3 lg:sticky lg:top-[76px] lg:h-[calc(100vh-96px)] lg:min-h-[560px]">
           <div className="flex items-center space-x-2 pb-2 border-b border-[#2A3040]">
             <Search className="w-4 h-4 text-gray-400" />
             <input
@@ -172,10 +189,10 @@ export default function DashboardPage() {
               const isSelected = inst.symbol === selectedSymbol;
               const isPositive = (q?.change || 0) >= 0;
               return (
-                <div
+                <button
                   key={inst.symbol}
-                  onClick={() => setSelectedSymbol(inst.symbol)}
-                  className={`py-2 px-2 flex items-center justify-between cursor-pointer rounded-md transition ${
+                  type="button" onClick={() => setSelectedSymbol(inst.symbol)}
+                  className={`w-full py-2.5 px-2 flex items-center justify-between rounded-md text-left transition ${
                     isSelected ? 'bg-blue-600/20' : 'hover:bg-[#1E2430]'
                   }`}
                 >
@@ -196,7 +213,7 @@ export default function DashboardPage() {
                       {q?.change_pct?.toFixed(2) || '0.00'}%
                     </div>
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -217,18 +234,18 @@ export default function DashboardPage() {
         </div>
 
         {/* Right Column: Chart, Replay Bar, Order Triggers */}
-        <div className="lg:col-span-3 space-y-3 flex flex-col">
+        <div className="min-w-0 space-y-3">
           
           {/* Controls Header: Timeframe + Buy/Sell Triggers */}
-          <div className="flex flex-wrap items-center justify-between gap-2 bg-[#151922] border border-[#2A3040] rounded-lg p-2.5">
+          <div className="flex flex-col items-stretch justify-between gap-3 rounded-lg border border-[#252d3b] bg-[#11151d] p-3 xl:flex-row xl:items-center">
             
             {/* Timeframe selector */}
-            <div className="flex items-center space-x-1">
+            <div className="flex min-w-0 items-center gap-1 overflow-x-auto pb-1 [scrollbar-width:thin] xl:pb-0">
               {(['1m', '2m', '3m', '5m', '10m', '15m', '30m', '45m', '1h', '4h', '1d', '1w', '1mo', '1y'] as const).map((tf) => (
                 <button
                   key={tf}
                   onClick={() => setTimeframe(tf)}
-                  className={`px-2.5 py-1 rounded text-xs font-mono font-semibold transition ${
+                  className={`shrink-0 rounded-md px-2.5 py-1.5 text-xs font-mono font-semibold transition ${
                     timeframe === tf
                       ? 'bg-blue-600 text-white'
                       : 'bg-[#1E2430] text-gray-400 hover:text-white'
@@ -240,13 +257,13 @@ export default function DashboardPage() {
             </div>
 
             {/* Quick Paper Trade Trigger Buttons */}
-            <div className="flex items-center space-x-2">
+            <div className="flex items-center gap-2">
               <button
                 onClick={() => {
                   setOrderModalSide('BUY');
                   setIsOrderModalOpen(true);
                 }}
-                className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-md shadow-emerald-500/20 transition flex items-center space-x-1"
+                className="flex items-center gap-1.5 rounded-md bg-emerald-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-emerald-500"
               >
                 <span>BUY</span>
                 <span className="font-mono text-[10px] opacity-80">₹{currentQuote.last_price?.toFixed(2)}</span>
@@ -256,7 +273,7 @@ export default function DashboardPage() {
                   setOrderModalSide('SELL');
                   setIsOrderModalOpen(true);
                 }}
-                className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-md shadow-rose-500/20 transition flex items-center space-x-1"
+                className="flex items-center gap-1.5 rounded-md bg-rose-600 px-4 py-2 text-xs font-bold text-white transition hover:bg-rose-500"
               >
                 <span>SELL</span>
                 <span className="font-mono text-[10px] opacity-80">₹{currentQuote.last_price?.toFixed(2)}</span>
@@ -264,7 +281,7 @@ export default function DashboardPage() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#2A3040] bg-[#151922] px-3 py-2 text-[11px]">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-[#252d3b] bg-[#11151d] px-3 py-2.5 text-[11px]">
             <span className="mr-1 font-semibold uppercase tracking-wide text-gray-400">Overlays</span>
             {['EMA 9', 'EMA 21', 'SMA 20', 'VWAP'].map((overlay) => (
               <label key={overlay} className="flex cursor-pointer items-center gap-1.5 text-gray-300">
@@ -272,15 +289,26 @@ export default function DashboardPage() {
                 {overlay}
               </label>
             ))}
-            <span className="ml-auto text-gray-500">More studies can be added through the indicator engine.</span>
+            <span className="ml-auto hidden text-gray-500 sm:inline">Studies are calculated on the selected bars</span>
           </div>
 
           {/* Interactive TradingView Chart */}
-          <div className="flex-1 min-h-[420px]">
+          <div className="h-[480px] min-w-0 sm:h-[560px] xl:h-[calc(100vh-290px)] xl:min-h-[560px]">
             {loadingChart ? (
-              <div className="w-full h-[420px] bg-[#0B0E14] border border-[#2A3040] rounded-lg flex items-center justify-center text-xs text-gray-400">
+              <div className="flex h-full w-full items-center justify-center rounded-lg border border-[#252d3b] bg-[#0b0e14] text-xs text-gray-400">
                 <RefreshCw className="w-5 h-5 animate-spin mr-2 text-blue-500" />
                 Loading Parquet candlestick dataset...
+              </div>
+            ) : chartError ? (
+              <div className="flex h-full flex-col items-center justify-center rounded-lg border border-[#252d3b] bg-[#0b0e14] px-6 text-center">
+                <BarChart2 className="mb-3 h-8 w-8 text-gray-600" />
+                <div className="text-sm font-semibold text-gray-200">Market data unavailable</div>
+                <p className="mt-1 max-w-md text-xs leading-5 text-gray-500">{chartError}</p>
+                {!getAuthToken() && <a href="/login" className="mt-4 rounded-md bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500">Sign in to load NIFTY data</a>}
+              </div>
+            ) : candles.length === 0 ? (
+              <div className="flex h-full flex-col items-center justify-center rounded-lg border border-[#252d3b] bg-[#0b0e14] text-center">
+                <BarChart2 className="mb-3 h-8 w-8 text-gray-600" /><div className="text-sm font-semibold text-gray-200">No candles in this range</div><p className="mt-1 text-xs text-gray-500">Choose another symbol or timeframe.</p>
               </div>
             ) : (
               <TradingChart
@@ -302,7 +330,7 @@ export default function DashboardPage() {
       </div>
 
       {/* Bottom Terminal Tabs: Positions, Orders, Trade History */}
-      <div className="bg-[#151922] border border-[#2A3040] rounded-lg overflow-hidden">
+      <div className="overflow-hidden rounded-lg border border-[#252d3b] bg-[#11151d]">
         <div className="flex border-b border-[#2A3040] bg-[#0B0E14] text-xs">
           {(['POSITIONS', 'ORDERS', 'TRADES'] as const).map((tab) => (
             <button
