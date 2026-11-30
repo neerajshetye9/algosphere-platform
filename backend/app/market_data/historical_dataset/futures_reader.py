@@ -38,9 +38,11 @@ class HistoricalFuturesReader:
         """
         Resolves existing futures parquet files across discovered roots using resolved real paths.
         Distinct files sharing a basename are NOT discarded.
+        Identical replica files across roots are deduplicated.
         Files are ordered chronologically across roots.
         """
         seen_realpaths = set()
+        seen_fingerprints = set()
         files = []
         def root_sort_key(r: DatasetRoot):
             years = r.get_years(self.underlying)
@@ -50,9 +52,36 @@ class HistoricalFuturesReader:
             pattern = r.get_futures_glob(self.underlying)
             for f in sorted(glob.glob(pattern)):
                 rp = os.path.realpath(f)
-                if rp not in seen_realpaths:
-                    seen_realpaths.add(rp)
-                    files.append(f)
+                if rp in seen_realpaths:
+                    continue
+                seen_realpaths.add(rp)
+
+                try:
+                    st = os.stat(f)
+                    pf = pq.ParquetFile(f)
+                    min_ts = None
+                    max_ts = None
+                    if pf.num_row_groups > 0:
+                        rg0 = pf.metadata.row_group(0)
+                        rgN = pf.metadata.row_group(pf.num_row_groups - 1)
+                        for c in range(rg0.num_columns):
+                            col = rg0.column(c)
+                            if col.path_in_schema == "ts" and col.statistics and col.statistics.has_min_max:
+                                min_ts = str(col.statistics.min)
+                                break
+                        for c in range(rgN.num_columns):
+                            col = rgN.column(c)
+                            if col.path_in_schema == "ts" and col.statistics and col.statistics.has_min_max:
+                                max_ts = str(col.statistics.max)
+                                break
+                    fingerprint = (st.st_size, pf.metadata.num_rows if pf.metadata else None, min_ts, max_ts)
+                    if fingerprint in seen_fingerprints:
+                        continue
+                    seen_fingerprints.add(fingerprint)
+                except Exception:
+                    pass
+
+                files.append(f)
 
         # Fallback to direct directory glob
         if not files:

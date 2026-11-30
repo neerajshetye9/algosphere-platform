@@ -64,6 +64,11 @@ class BacktestEngine:
                     entry_price = fill_price
                     entry_time = current_candle.timestamp
                     entry_charges = charges
+                else:
+                    logger.warning(
+                        f"Backtest entry skipped for {request.symbol} at {current_candle.timestamp}: "
+                        f"Insufficient cash (available: {cash:.2f}, required: {required_capital + charges:.2f} for qty {order_qty} @ {fill_price:.2f})"
+                    )
                 pending_signal = None
 
             elif pending_signal == "EXIT" and position_qty > 0:

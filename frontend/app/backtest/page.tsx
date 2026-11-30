@@ -18,7 +18,7 @@ function BacktestContent() {
   const [timeframe, setTimeframe] = useState('5m');
   const [startDate, setStartDate] = useState('2026-10-01');
   const [endDate, setEndDate] = useState('2026-10-25');
-  const [capital, setCapital] = useState(100000);
+  const [capital, setCapital] = useState(1000000);
   const [slippage, setSlippage] = useState(0.05);
   const [brokerage, setBrokerage] = useState(20.0);
 

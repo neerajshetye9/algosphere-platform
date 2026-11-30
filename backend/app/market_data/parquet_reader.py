@@ -2,7 +2,7 @@ import os
 from abc import ABC, abstractmethod
 from typing import List, Optional, Dict, Tuple, Any, Iterator
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -76,16 +76,9 @@ def _prune_row_groups(
 
 class LocalStorageProvider(MarketDataStorageProvider):
     def get_dataset_path(self, symbol: str) -> str:
-        local_file = os.path.join(settings.LOCAL_PARQUET_DIR, f"{symbol}_1m.parquet")
-        if os.path.exists(local_file):
-            return local_file
-        local_exact = os.path.join(settings.LOCAL_PARQUET_DIR, f"{symbol}.parquet")
-        if os.path.exists(local_exact):
-            return local_exact
-
         from backend.app.market_data.historical_dataset.service import historical_dataset_service
-        if historical_dataset_service.is_configured():
-            target_und = "NIFTY" if symbol.upper() in ("NIFTY", "NIFTY50") else symbol.upper()
+        if historical_dataset_service.is_configured() and symbol.upper() in ("NIFTY", "NIFTY50"):
+            target_und = "NIFTY"
             try:
                 reader = historical_dataset_service.get_spot_reader(target_und)
                 if reader.is_available:
@@ -94,6 +87,13 @@ class LocalStorageProvider(MarketDataStorageProvider):
                 raise
             except Exception:
                 pass
+
+        local_file = os.path.join(settings.LOCAL_PARQUET_DIR, f"{symbol}_1m.parquet")
+        if os.path.exists(local_file):
+            return local_file
+        local_exact = os.path.join(settings.LOCAL_PARQUET_DIR, f"{symbol}.parquet")
+        if os.path.exists(local_exact):
+            return local_exact
 
         if os.path.exists(settings.LOCAL_PARQUET_DIR):
             for f in os.listdir(settings.LOCAL_PARQUET_DIR):
@@ -536,6 +536,31 @@ class ParquetDataReader:
         Loads candles via incremental streaming iterator, avoiding full raw table duplication.
         Preserves chronological ordering and applies requested limit.
         """
+        # Tail optimization for bounded recency queries (e.g. chart or latest quote check)
+        if start_date is None and end_date is None and limit is not None and limit > 0:
+            from backend.app.market_data.historical_dataset.service import historical_dataset_service
+            if historical_dataset_service.is_configured() and symbol.upper() in ("NIFTY", "NIFTY50"):
+                reader = historical_dataset_service.get_spot_reader("NIFTY")
+                if reader.is_available:
+                    latest_ts = reader.get_latest_timestamp() if hasattr(reader, "get_latest_timestamp") else None
+                    if latest_ts:
+                        tf_map = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "1d": 375}
+                        mins_per_candle = tf_map.get(timeframe.lower(), 5)
+                        total_mins = limit * mins_per_candle
+                        trading_days = max(2, (total_mins // 375) + 3)
+                        cal_days = max(14, trading_days * 3 + 10)
+                        est_start = (latest_ts - timedelta(days=cal_days)).strftime("%Y-%m-%d")
+                        sub_candles = cls.load_candles(
+                            symbol=symbol,
+                            start_date=est_start,
+                            end_date=end_date,
+                            timeframe=timeframe,
+                            limit=None,
+                            storage_provider=storage_provider
+                        )
+                        if len(sub_candles) >= limit:
+                            return sub_candles[-limit:]
+
         candles: List[Candle] = []
         needs_sort = False
         last_ts = None
