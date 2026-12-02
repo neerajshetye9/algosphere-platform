@@ -40,6 +40,13 @@ yarn-error.log*
 .aws/
 .serverless/
 *.pem
+infrastructure/cdk/cdk.out/
+infrastructure/cdk/.cdk.staging/
+infrastructure/cdk/.venv/
+
+# Runtime caches & generated TS incremental info
+backend_data/
+frontend/tsconfig.tsbuildinfo
 
 # Mobile (Capacitor / Android / iOS)
 frontend/android/

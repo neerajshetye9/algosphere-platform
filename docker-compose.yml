@@ -1,6 +1,19 @@
 version: '3.8'
 
 services:
+  redis:
+    image: redis:7-alpine
+    container_name: algosphere-market-bus
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "128mb", "--maxmemory-policy", "volatile-lru"]
+    volumes:
+      - redis_market_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
   backend:
     build:
       context: .
@@ -12,17 +25,41 @@ services:
       - ENVIRONMENT=${ENVIRONMENT:-development}
       - DATABASE_URL=${DATABASE_URL:-sqlite:////app/data/algosphere.db}
       - SECRET_KEY=${SECRET_KEY:-algosphere_dev_default_key_only_for_local_testing_32ch}
+      - INTERNAL_INGESTION_SECRET=${INTERNAL_INGESTION_SECRET:-algosphere_dev_internal_ingestion_key_32char}
+      - STORAGE_BACKEND=${STORAGE_BACKEND:-local}
+      - S3_DATASET_PREFIX=${S3_DATASET_PREFIX:-historical/1m}
+      - AWS_REGION=${AWS_REGION:-ap-south-1}
+      - S3_MARKET_DATA_BUCKET=${S3_MARKET_DATA_BUCKET:-algosphere-market-data}
+      - COGNITO_USER_POOL_ID=${COGNITO_USER_POOL_ID:-}
+      - COGNITO_APP_CLIENT_ID=${COGNITO_APP_CLIENT_ID:-}
+      - COGNITO_REGION=${COGNITO_REGION:-ap-south-1}
+      - USE_COGNITO=${USE_COGNITO:-false}
+      - REDIS_URL=redis://redis:6379/0
+      - UPSTOX_ACCESS_TOKEN=${UPSTOX_ACCESS_TOKEN:-}
+      - UPSTOX_LIVE_FEED_ENABLED=${UPSTOX_LIVE_FEED_ENABLED:-false}
+      - UPSTOX_MARKET_DATA_INSTRUMENT_KEYS=${UPSTOX_MARKET_DATA_INSTRUMENT_KEYS:-}
+      - UPSTOX_MARKET_DATA_MODE=${UPSTOX_MARKET_DATA_MODE:-ltpc}
+      - UPSTOX_MARKET_DATA_SYMBOL_MAP=${UPSTOX_MARKET_DATA_SYMBOL_MAP:-}
+      - UPSTOX_HISTORICAL_CACHE_DIR=/app/data/upstox_historical
+      - UPSTOX_INSTRUMENT_CACHE_DIR=/app/data/instruments
+      - UPSTOX_INSTRUMENT_MASTER_URL=${UPSTOX_INSTRUMENT_MASTER_URL:-https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz}
       - LOCAL_PARQUET_DIR=/app/data-pipelines/sample_data
-      - CORS_ORIGINS=["http://localhost:3000","http://127.0.0.1:3000","capacitor://localhost","ionic://localhost"]
+      - CORS_ORIGINS=${CORS_ORIGINS:-["http://localhost:3000","http://127.0.0.1:3000","capacitor://localhost","ionic://localhost"]}
     volumes:
       - ./backend_data:/app/data
       - ./data-pipelines/sample_data:/app/data-pipelines/sample_data
     restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
 
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8000/api/v1}
+        - NEXT_PUBLIC_WS_URL=${NEXT_PUBLIC_WS_URL:-ws://localhost:8000/ws/market}
     container_name: algosphere-frontend
     ports:
       - "3000:3000"
@@ -32,3 +69,6 @@ services:
     depends_on:
       - backend
     restart: unless-stopped
+
+volumes:
+  redis_market_data:
