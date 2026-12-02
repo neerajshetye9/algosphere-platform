@@ -109,6 +109,20 @@ export default function StrategiesPage() {
     setExitConditions(exitConditions.filter((_, i) => i !== idx));
   };
 
+  const loadPreset = (preset: 'ema' | 'rsi') => {
+    if (preset === 'ema') {
+      setName('EMA 9/21 Trend Crossover');
+      setDescription('Long on EMA 9 crossing above EMA 21; exit on bearish cross.');
+      setEntryConditions([{ indicator: 'EMA', params: { period: 9 }, operator: 'CROSSES_ABOVE', compare_to: 'INDICATOR', compare_indicator: 'EMA', compare_params: { period: 21 } }]);
+      setExitConditions([{ indicator: 'EMA', params: { period: 9 }, operator: 'CROSSES_BELOW', compare_to: 'INDICATOR', compare_indicator: 'EMA', compare_params: { period: 21 } }]);
+    } else {
+      setName('RSI 30/70 Mean Reversion');
+      setDescription('Long when RSI crosses back above 30; exit when RSI crosses above 70.');
+      setEntryConditions([{ indicator: 'RSI', params: { period: 14 }, operator: 'CROSSES_ABOVE', compare_to: 'VALUE', compare_value: 30 }]);
+      setExitConditions([{ indicator: 'RSI', params: { period: 14 }, operator: 'CROSSES_ABOVE', compare_to: 'VALUE', compare_value: 70 }]);
+    }
+  };
+
   const handleSaveStrategy = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -182,6 +196,15 @@ export default function StrategiesPage() {
         
         {/* Left 2 Cols: Form Builder */}
         <form onSubmit={handleSaveStrategy} className="lg:col-span-2 space-y-5">
+
+          <div className="rounded-xl border border-[#2A3040] bg-[#151922] p-4">
+            <div className="mb-3 text-xs font-bold uppercase tracking-wider text-gray-300">Starter strategies</div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={() => loadPreset('ema')} className="rounded-lg border border-[#354054] px-3 py-2 text-xs text-gray-200 hover:border-blue-500">EMA 9/21 trend crossover</button>
+              <button type="button" onClick={() => loadPreset('rsi')} className="rounded-lg border border-[#354054] px-3 py-2 text-xs text-gray-200 hover:border-blue-500">RSI 30/70 mean reversion</button>
+            </div>
+            <p className="mt-2 text-[11px] text-gray-500">Rule templates for research. Costs, fills, and historical coverage affect results; backtest before paper testing.</p>
+          </div>
           
           {savedSuccess && (
             <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs flex items-center space-x-2">
@@ -217,21 +240,27 @@ export default function StrategiesPage() {
               </div>
 
               <div>
-                <label className="block text-xs text-gray-400 mb-1">Instrument</label>
-                <select
+                <label className="block text-xs text-gray-400 mb-1">Instrument (Symbol or Upstox Key)</label>
+                <input
+                  type="text"
+                  list="upstox-strategy-symbols"
                   value={instrument}
                   onChange={(e) => setInstrument(e.target.value)}
-                  className="w-full bg-[#0B0E14] border border-[#2A3040] rounded-lg px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-blue-500"
-                >
-                  <option value="NIFTY50">NIFTY50 (NSE)</option>
-                  <option value="BANKNIFTY">BANKNIFTY (NSE)</option>
-                  <option value="RELIANCE">RELIANCE (NSE)</option>
-                  <option value="TCS">TCS (NSE)</option>
-                  <option value="INFY">INFY (NSE)</option>
-                  <option value="HDFCBANK">HDFCBANK (NSE)</option>
-                  <option value="AAPL">AAPL (NASDAQ)</option>
-                  <option value="TSLA">TSLA (NASDAQ)</option>
-                </select>
+                  placeholder="RELIANCE, TCS, NIFTY50, NSE_EQ|..."
+                  className="w-full bg-[#0B0E14] border border-[#2A3040] rounded-lg px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-blue-500 font-mono"
+                  required
+                />
+                <datalist id="upstox-strategy-symbols">
+                  <option value="NIFTY50" />
+                  <option value="BANKNIFTY" />
+                  <option value="RELIANCE" />
+                  <option value="TCS" />
+                  <option value="INFY" />
+                  <option value="HDFCBANK" />
+                  <option value="ICICIBANK" />
+                  <option value="SBIN" />
+                  <option value="TATAMOTORS" />
+                </datalist>
               </div>
 
               <div className="sm:col-span-2">

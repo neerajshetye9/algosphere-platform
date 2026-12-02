@@ -51,7 +51,16 @@
 8. **Market Replay Engine:**
    - Chronological tick-by-tick and candle-by-candle replay at configurable speeds (1x to 50x) broadcasting over WebSockets (`/ws/market`).
 
-9. **AWS Cloud-Native Foundation:**
+9. **Multi-Year Historical Market & Options Dataset Integration (NIFTY 2024–2026):**
+   - **Multi-Year Discovery:** Seamless auto-discovery of multi-year parent directories (`dataset/NIFTY_1MIN_YYYY/`) or single-year roots, unifying independent yearly roots into one logical dataset with partition collision detection (`DatasetConflictError`).
+   - **Bounded Memory Streaming:** PyArrow row-group batch streaming (`iter_points`, `iter_candles`, `iter_futures`, `iter_contract_bars`) for memory-safe iteration across 200M+ rows with constant memory footprint.
+   - **Decoupled Architecture:** Strict separation between public REST constraints (180-day window, 5,000 candle cap, authenticated) and internal quantitative research/backtesting (unrestricted multi-year continuous span).
+   - **Contract-Aware Options & Greeks:** 1-minute historical options preserving contract identity, pre-computed Black-Scholes Greeks ($\Delta, \nu, \Theta, \Gamma$) and decimal Implied Volatility ($\sigma$), with SQL NULL semantics (zero NaNs).
+   - **Parity Forward & Straddles:** Parity-forward ATM strike selection and minute-aligned CE/PE synthetic straddles.
+   - **Spot Representation:** Authentic index point series (`GET /spot/points`) alongside session-anchored derived OHLC (`GET /spot`, `is_derived=True`, 09:15 IST open) with strict duplicate conflict checks (`SpotDataConflictError`).
+   - **Automated Validation CLI:** Provenance and financial sanity verification (`scripts/validate_historical_dataset.py`) supporting quick checks and full SHA-256 checksum audit with child root isolation and server path sanitization.
+
+10. **AWS Cloud-Native Foundation:**
    - Integration-ready for Amazon Aurora MySQL, DynamoDB portfolio state, S3 Parquet datasets, SQS ingestion queues, and Cognito identity tokens with automated local resilience.
 
 ---
@@ -189,6 +198,12 @@ source .venv/bin/activate
 
 # Install dependencies
 pip install -r backend/requirements.txt
+
+# (Optional) Point to Historical Market Dataset (e.g. NIFTY 2026)
+export HISTORICAL_DATA_ROOT="/path/to/NIFTY_2026_DATA"
+
+# Run dataset validation & provenance checks
+python scripts/validate_historical_dataset.py
 
 # Start backend server
 uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload

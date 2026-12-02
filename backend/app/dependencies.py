@@ -1,3 +1,4 @@
+import secrets
 from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
@@ -64,3 +65,24 @@ def get_current_user_optional(
         return get_current_user(db, token, authorization)
     except Exception:
         return None
+
+
+def verify_internal_worker_token(
+    x_internal_token: str | None = Header(None, alias="X-Internal-Token")
+) -> bool:
+    """
+    Enforces internal service boundary for authoritative market ingestion and tick processing.
+    Uses constant-time comparison to prevent timing side-channel attacks.
+    Ordinary frontend users cannot supply market ticks.
+    """
+    if not x_internal_token or not settings.INTERNAL_INGESTION_SECRET:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Authoritative market ticks can only be submitted by trusted internal ingestion workers"
+        )
+    if not secrets.compare_digest(str(x_internal_token).strip(), settings.INTERNAL_INGESTION_SECRET.strip()):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Authoritative market ticks can only be submitted by trusted internal ingestion workers"
+        )
+    return True

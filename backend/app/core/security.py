@@ -21,21 +21,27 @@ _jwks_cache: Dict[str, Any] = {"keys": {}, "expires_at": 0}
 def hash_password(password: str) -> str:
     try:
         return pwd_context.hash(password)
-    except Exception:
-        salt = secrets.token_hex(16)
-        h = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
-        return f"sha256${salt}${h}"
+    except Exception as e:
+        logger.error(f"Password hashing service failure: {e}")
+        raise RuntimeError("Password hashing service unavailable. Operation failed closed.") from e
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
+    if not plain_password or not hashed_password:
+        return False
     try:
         if hashed_password.startswith("sha256$"):
-            _, salt, original_hash = hashed_password.split("$")
-            test_hash = hashlib.sha256((salt + plain_password).encode("utf-8")).hexdigest()
-            return test_hash == original_hash
+            # Legacy backward compatibility check for existing accounts; never generates new SHA-256
+            parts = hashed_password.split("$")
+            if len(parts) == 3:
+                salt = parts[1]
+                original_hash = parts[2]
+                test_hash = hashlib.sha256((salt + plain_password).encode("utf-8")).hexdigest()
+                return secrets.compare_digest(test_hash, original_hash)
+            return False
         return pwd_context.verify(plain_password, hashed_password)
     except Exception as e:
-        logger.error(f"Password verification failed: {e}")
+        logger.error(f"Password verification error: {e}")
         return False
 
 

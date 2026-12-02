@@ -11,8 +11,24 @@ All REST endpoints are versioned under `/api/v1`.
 ## Market Data & Replay
 - `GET /api/v1/market/instruments` — Retrieve tradeable instruments (NSE, NASDAQ)
 - `GET /api/v1/market/quotes` — Retrieve latest quotes with price change & percentage
-- `GET /api/v1/market/candles?symbol=NIFTY50&timeframe=5m` — Fetch OHLCV candles from Parquet
-- `POST /api/v1/market/replay/control` — Control market replay (`start`, `pause`, `resume`, `stop`, `set_speed`) with multi-user `session_id` isolation
+- `GET /api/v1/market/candles?symbol=NIFTY50&timeframe=5m` — Fetch OHLCV candles from Parquet (Local or S3)
+- `POST /api/v1/market/replay/control` — Control market replay (`start`, `pause`, `resume`, `stop`, `set_speed`, `status`) strictly authenticated per user session
+- `GET /api/v1/market/replay/status` — Get status, current index, and progress for the authenticated user's replay session
+
+## Historical Dataset & Options Research (Authenticated)
+All endpoints require `Authorization: Bearer <TOKEN>` and enforce bounded execution (max window 180 days, limit ≤ 5,000 records, offset pagination).
+- `GET /api/v1/market-data/availability` — Check historical dataset availability, discovered underlyings, root paths, and multi-year status
+- `GET /api/v1/market-data/datasets` — Summary of all discovered dataset roots, trading spans, row counts, and partition counts
+- `GET /api/v1/market-data/validate?underlying=NIFTY&check_checksums=false` — Financial integrity and sanity audit (ATM delta, IV coverage, zero NaNs, futures basis; SHA-256 restricted to admin/CLI)
+- `GET /api/v1/market-data/spot/points?underlying=NIFTY&limit=500&offset=0` — Authentic index observation point series (`is_point=True`)
+- `GET /api/v1/market-data/spot?underlying=NIFTY&timeframe=5m&limit=500&offset=0` — Session-anchored derived OHLCV candles (`is_derived=True`, 09:15 IST open)
+- `GET /api/v1/market-data/futures?underlying=NIFTY&expiry=YYYY-MM-DD&limit=500&offset=0` — 1-minute futures bars with contract volume & open interest
+- `GET /api/v1/market-data/options/expiries?underlying=NIFTY&monthly_only=false` — All listed weekly and monthly option expiration dates
+- `GET /api/v1/market-data/options/strikes?underlying=NIFTY&date=YYYY-MM-DD&expiry=YYYY-MM-DD` — Strike prices traded on the specified trading date
+- `GET /api/v1/market-data/options/chain?underlying=NIFTY&date=YYYY-MM-DD&expiry=YYYY-MM-DD&at_time=HH:MM` — Snapshot option chain at exact minute with parity forward, ATM strike, Greeks, and contract marks
+- `GET /api/v1/market-data/options/contract?underlying=NIFTY&date=YYYY-MM-DD&expiry=YYYY-MM-DD&strike=24000&right=CE&limit=500&offset=0` — 1-minute single contract bars with Black-Scholes Greeks (`iv`, `delta`, `gamma`, `vega`, `theta`)
+- `GET /api/v1/market-data/options/straddle?underlying=NIFTY&date=YYYY-MM-DD&expiry=YYYY-MM-DD&strike=24000&limit=500&offset=0` — Exact-minute inner-joined CE/PE synthetic straddle bars, net delta, and theta burn
+- `GET /api/v1/market-data/options/expiry-depth?underlying=NIFTY&date=YYYY-MM-DD` — Market depth across all expiries on a given trading date
 
 ## Watchlists
 - `GET /api/v1/watchlists` — List user's custom watchlists
@@ -34,8 +50,9 @@ All REST endpoints are versioned under `/api/v1`.
 - `GET /api/v1/backtests/{job_id}` — Get detailed metrics, equity curve & trade logs
 
 ## Paper Trading Orders & Portfolio
-- `POST /api/v1/orders` — Place a simulated paper-trading order (Market, Limit, StopLoss)
-- `DELETE /api/v1/orders/{order_id}` — Cancel a pending simulated order
+- `POST /api/v1/orders` — Place a simulated paper-trading order (Market, Limit, StopLoss) with reservation validation
+- `DELETE /api/v1/orders/{order_id}` — Cancel a pending simulated order and release reservations
+- `POST /api/v1/orders/process-ticks` — Event-driven trigger to evaluate and fill pending orders against new price updates
 - `GET /api/v1/orders` — View order book
 - `GET /api/v1/trades` — View filled trades history
 - `GET /api/v1/portfolio` — Real-time virtual balance, equity, and positions

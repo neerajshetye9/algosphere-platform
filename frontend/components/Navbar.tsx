@@ -47,8 +47,8 @@ export default function Navbar() {
 
   return (
     <header className="sticky top-0 z-50 bg-[#0B0E14]/95 backdrop-blur border-b border-[#2A3040]">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex items-center justify-between h-14">
+      <div className="mx-auto max-w-[1680px] px-3 sm:px-5 lg:px-7">
+        <div className="flex h-[60px] items-center justify-between">
           
           {/* Logo & Paper Trading Badge */}
           <div className="flex items-center space-x-3">
@@ -56,7 +56,7 @@ export default function Navbar() {
               <div className="w-8 h-8 rounded-lg bg-blue-600 flex items-center justify-center shadow-lg shadow-blue-500/20">
                 <TrendingUp className="w-5 h-5 text-white" />
               </div>
-              <span className="bg-gradient-to-r from-blue-400 to-indigo-300 bg-clip-text text-transparent font-extrabold text-lg">
+              <span className="bg-gradient-to-r from-blue-300 to-indigo-200 bg-clip-text text-transparent font-extrabold text-base tracking-tight">
                 AlgoSphere
               </span>
             </Link>
@@ -68,7 +68,7 @@ export default function Navbar() {
           </div>
 
           {/* Desktop Navigation Links */}
-          <nav className="hidden md:flex items-center space-x-1">
+          <nav className="hidden md:flex items-center gap-1">
             {navLinks.map((link) => {
               const Icon = link.icon;
               const isActive = pathname === link.href;
@@ -76,7 +76,7 @@ export default function Navbar() {
                 <Link
                   key={link.name}
                   href={link.href}
-                  className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                  className={`flex items-center gap-1.5 rounded-md px-3 py-2 text-xs font-medium transition-colors ${
                     isActive
                       ? 'bg-blue-600/15 text-blue-400 border border-blue-500/20'
                       : 'text-gray-400 hover:text-white hover:bg-[#1E2430]'

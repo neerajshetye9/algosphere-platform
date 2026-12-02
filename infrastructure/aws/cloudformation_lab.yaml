@@ -1,5 +1,29 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: 'AlgoSphere AWS Cloud Infrastructure — Lab Maker 15-Task Integration Stack'
+Description: >
+  AlgoSphere AWS Cloud Infrastructure — Lab Maker Integration Stack.
+  
+  DEPLOYMENT STATUS & BOUNDARY DOCUMENTATION:
+  1. Resources Defined & Managed by this Template:
+     - BackendSecurityGroup & DatabaseSecurityGroup (EC2 Security Groups)
+     - BackendInstanceRole (IAM Role with least-privilege policies for S3, SQS, DynamoDB, SecretsManager, CloudWatch)
+     - BackendInstanceProfile (EC2 Instance Profile referencing BackendInstanceRole)
+     - CognitoUserPool ('algosphere-users') & CognitoAppClient ('algosphere-web-client')
+     - DatabaseSecret (Secrets Manager dynamic credential generation)
+     - PortfolioStateTable (DynamoDB PAY_PER_REQUEST user portfolio store)
+     - MarketDataBucket (S3 bucket with SSE-AES256 and Versioning)
+     - MarketDataQueue & MarketDataDeadLetterQueue (SQS queue with maxReceiveCount: 5 redrive policy)
+     - BackendLogGroup (CloudWatch Logs /algosphere/backend with 30-day retention)
+  
+  2. External / Pre-provisioned by AWS Lab Maker:
+     - VPC and Subnets (Default/Lab VPC, CIDR 10.0.0.0/16)
+     - Internet Gateway / NAT Gateway routing
+     - Student sandbox IAM role boundaries (LabRole / Learner account policies)
+  
+  3. Intentionally Unimplemented / Not Active in Sandbox:
+     - Aurora MySQL Cluster: Logical connection credentials managed via DatabaseSecret; live cluster provisioning omitted per project rule ("Do not deploy live AWS resources").
+     - Standalone SQS Worker Daemon: Application code has SQS ingestion adapter, but background EC2/ECS daemon process is not actively polling in the repository.
+     - Live EC2 Instances: Launch templates / AMI deployment not executed live.
+     - Live Broker Order Routing: Strictly forbidden by design (paper trading only).
 
 Parameters:
   EnvironmentName:
@@ -46,7 +70,7 @@ Resources:
         Statement:
           - Effect: Allow
             Principal:
-              Service: [ec2.amazonaws.com, lambda.amazonaws.com]
+              Service: ec2.amazonaws.com
             Action: sts:AssumeRole
       Policies:
         - PolicyName: AlgoSphereBackendAccessPolicy
@@ -55,12 +79,13 @@ Resources:
             Statement:
               - Effect: Allow
                 Action:
-                  - s3:GetObject
                   - s3:ListBucket
+                Resource: !Sub 'arn:aws:s3:::${MarketDataBucket}'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
                   - s3:PutObject
-                Resource:
-                  - !Sub 'arn:aws:s3:::${MarketDataBucket}'
-                  - !Sub 'arn:aws:s3:::${MarketDataBucket}/*'
+                Resource: !Sub 'arn:aws:s3:::${MarketDataBucket}/*'
               - Effect: Allow
                 Action:
                   - dynamodb:GetItem
@@ -72,7 +97,9 @@ Resources:
                   - sqs:SendMessage
                   - sqs:ReceiveMessage
                   - sqs:DeleteMessage
-                Resource: !GetAtt MarketDataQueue.Arn
+                Resource:
+                  - !GetAtt MarketDataQueue.Arn
+                  - !GetAtt MarketDataDeadLetterQueue.Arn
               - Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
@@ -83,6 +110,13 @@ Resources:
                   - logs:CreateLogStream
                   - logs:PutLogEvents
                 Resource: 'arn:aws:logs:*:*:*'
+
+  BackendInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Path: '/'
+      Roles:
+        - !Ref BackendInstanceRole
 
   # 3. Cognito User Pool & App Client
   CognitoUserPool:
@@ -147,13 +181,27 @@ Resources:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault:
               SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
 
-  # 10. SQS Ingestion Queue
+  # 10. SQS Ingestion Queue & Dead-Letter Queue
+  MarketDataDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: 'algosphere-market-ticks-dlq'
+      MessageRetentionPeriod: 1209600
+
   MarketDataQueue:
     Type: AWS::SQS::Queue
     Properties:
       QueueName: 'algosphere-market-ticks'
       VisibilityTimeout: 60
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt MarketDataDeadLetterQueue.Arn
+        maxReceiveCount: 5
 
   # 15. CloudWatch Logs
   BackendLogGroup:
@@ -167,9 +215,13 @@ Outputs:
     Value: !Ref CognitoUserPool
   CognitoAppClientId:
     Value: !Ref CognitoAppClient
+  BackendInstanceProfileArn:
+    Value: !GetAtt BackendInstanceProfile.Arn
   DynamoDBTableName:
     Value: !Ref PortfolioStateTable
   S3BucketName:
     Value: !Ref MarketDataBucket
   SQSQueueUrl:
     Value: !Ref MarketDataQueue
+  SQSDLQQueueUrl:
+    Value: !Ref MarketDataDeadLetterQueue

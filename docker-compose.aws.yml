@@ -1,0 +1,22 @@
+services:
+  backend:
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ${AWS_REGION:-ap-south-1}
+        awslogs-group: ${CW_BACKEND_LOG_GROUP:-/algosphere/backend}
+        awslogs-stream: backend-container
+        awslogs-create-group: "true"
+
+  frontend:
+    build:
+      args:
+        - NEXT_PUBLIC_API_URL=/api/v1
+        - NEXT_PUBLIC_WS_URL=/ws/market
+    logging:
+      driver: awslogs
+      options:
+        awslogs-region: ${AWS_REGION:-ap-south-1}
+        awslogs-group: ${CW_FRONTEND_LOG_GROUP:-/algosphere/frontend}
+        awslogs-stream: frontend-container
+        awslogs-create-group: "true"

@@ -33,6 +33,8 @@ class User(Base):
     trades = relationship("Trade", back_populates="user", cascade="all, delete-orphan")
     portfolio = relationship("VirtualPortfolio", back_populates="user", uselist=False, cascade="all, delete-orphan")
     positions = relationship("Position", back_populates="user", cascade="all, delete-orphan")
+    wallet_transactions = relationship("WalletTransaction", back_populates="user", cascade="all, delete-orphan")
+    chart_states = relationship("UserChartState", back_populates="user", cascade="all, delete-orphan")
 
 
 class UserPreference(Base):
@@ -43,6 +45,12 @@ class UserPreference(Base):
     default_timeframe = Column(String(10), default="5m")
     theme = Column(String(20), default="dark")
     initial_capital = Column(Float, default=1000000.0)  # Default 10 Lakhs INR
+    brokerage_mode = Column(String(30), default="ZERODHA_STANDARD")  # ZERODHA_STANDARD or CUSTOM
+    custom_brokerage_flat = Column(Float, default=20.0)
+    custom_brokerage_pct = Column(Float, default=0.03)
+    custom_delivery_flat = Column(Float, default=0.0)
+    custom_delivery_pct = Column(Float, default=0.0)
+    custom_options_flat = Column(Float, default=20.0)
     created_at = Column(DateTime, default=utc_now)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
@@ -81,6 +89,9 @@ class WatchlistItem(Base):
     id = Column(String(36), primary_key=True, default=generate_uuid)
     watchlist_id = Column(String(36), ForeignKey("watchlists.id", ondelete="CASCADE"), nullable=False, index=True)
     symbol = Column(String(50), nullable=False, index=True)
+    instrument_key = Column(String(100), nullable=True, index=True)
+    exchange = Column(String(20), default="NSE")
+    segment = Column(String(20), default="NSE_EQ")
     added_at = Column(DateTime, default=utc_now)
 
     watchlist = relationship("Watchlist", back_populates="items")
@@ -183,15 +194,26 @@ class Order(Base):
     id = Column(String(36), primary_key=True, default=generate_uuid)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     symbol = Column(String(50), nullable=False, index=True)
+    instrument_key = Column(String(100), nullable=True, index=True)
+    exchange = Column(String(20), default="NSE")
+    segment = Column(String(20), default="NSE_EQ")
+    product_type = Column(String(15), default="CNC")  # CNC, MIS, NRML
+    instrument_type = Column(String(20), default="EQ")  # EQ, FUT, CE, PE, INDEX, COMMODITY
+    lot_size = Column(Integer, default=1)
     side = Column(String(10), nullable=False)  # BUY / SELL
     order_type = Column(String(20), default="MARKET")  # MARKET, LIMIT, STOP_LOSS
     quantity = Column(Integer, nullable=False)
     limit_price = Column(Float, nullable=True)
     stop_price = Column(Float, nullable=True)
+    stop_loss_price = Column(Float, nullable=True)
+    target_price = Column(Float, nullable=True)
+    parent_order_id = Column(String(36), nullable=True, index=True)
+    order_role = Column(String(15), default="ENTRY")  # ENTRY, SL, TP
     status = Column(String(20), default="PENDING")  # PENDING, FILLED, REJECTED, CANCELLED
     filled_quantity = Column(Integer, default=0)
     average_price = Column(Float, default=0.0)
     charges = Column(Float, default=0.0)
+    charge_breakdown = Column(JSON, nullable=True)
     idempotency_key = Column(String(64), nullable=True, index=True)
     created_at = Column(DateTime, default=utc_now)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
@@ -202,15 +224,23 @@ class Order(Base):
 
 class Trade(Base):
     __tablename__ = "trades"
+    __table_args__ = (
+        UniqueConstraint("order_id", name="uq_trade_order"),
+    )
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     order_id = Column(String(36), ForeignKey("orders.id", ondelete="CASCADE"), nullable=False)
     symbol = Column(String(50), nullable=False)
+    instrument_key = Column(String(100), nullable=True, index=True)
+    exchange = Column(String(20), default="NSE")
+    segment = Column(String(20), default="NSE_EQ")
+    product_type = Column(String(15), default="CNC")
     side = Column(String(10), nullable=False)
     quantity = Column(Integer, nullable=False)
     price = Column(Float, nullable=False)
     charges = Column(Float, default=0.0)
+    charge_breakdown = Column(JSON, nullable=True)
     realized_pnl = Column(Float, default=0.0)
     executed_at = Column(DateTime, default=utc_now)
 
@@ -239,13 +269,51 @@ class Position(Base):
     id = Column(String(36), primary_key=True, default=generate_uuid)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     symbol = Column(String(50), nullable=False, index=True)
-    quantity = Column(Integer, default=0)
+    instrument_key = Column(String(100), nullable=True, index=True)
+    exchange = Column(String(20), default="NSE")
+    segment = Column(String(20), default="NSE_EQ")
+    product_type = Column(String(15), default="CNC")
+    instrument_type = Column(String(20), default="EQ")
+    lot_size = Column(Integer, default=1)
+    quantity = Column(Integer, default=0)  # positive = long, negative = short
     average_buy_price = Column(Float, default=0.0)
+    margin_blocked = Column(Float, default=0.0)
     current_price = Column(Float, default=0.0)
     unrealized_pnl = Column(Float, default=0.0)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
     user = relationship("User", back_populates="positions")
+
+
+class WalletTransaction(Base):
+    __tablename__ = "wallet_transactions"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    action = Column(String(20), nullable=False)  # DEPOSIT, WITHDRAW, RESET
+    amount = Column(Float, nullable=False)
+    balance_after = Column(Float, nullable=False)
+    note = Column(String(255), default="")
+    created_at = Column(DateTime, default=utc_now)
+
+    user = relationship("User", back_populates="wallet_transactions")
+
+
+class UserChartState(Base):
+    __tablename__ = "user_chart_states"
+    __table_args__ = (
+        UniqueConstraint("user_id", "instrument_key", name="uq_user_chart_instrument"),
+    )
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    instrument_key = Column(String(100), nullable=False, index=True)
+    timeframe = Column(String(10), default="5m")
+    layout_json = Column(JSON, nullable=True)
+    drawings_json = Column(JSON, nullable=True)
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+
+    user = relationship("User", back_populates="chart_states")
 
 
 class AuditLog(Base):
