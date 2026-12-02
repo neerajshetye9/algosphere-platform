@@ -30,7 +30,7 @@ def main() -> None:
     account = ctx("account") or os.getenv("CDK_DEFAULT_ACCOUNT") or None
 
     env_name = ctx("environment") or os.getenv("ENVIRONMENT") or "production"
-    instance_type = ctx("instance_type", "t3.medium")
+    instance_type = ctx("instance_type", "m7i-flex.large")
     db_instance_type = ctx("db_instance_type", "t4g.micro")
     repo_url = ctx("repo_url", "https://github.com/neerajshetye9/algosphere-platform.git")
     repo_branch = ctx("repo_branch", "feat/aws-production-hardening")

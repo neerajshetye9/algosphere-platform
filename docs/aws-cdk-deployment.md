@@ -2,9 +2,9 @@
 
 Production-structured deployment guide across 6 core AWS services in **`ap-south-1` (Mumbai)**:
 
-1. **EC2** (`t3.medium` default, 4 GiB RAM, Amazon Linux 2023, 25 GB encrypted `gp3`, 2 GiB swap, Nginx reverse proxy, Elastic IP, Docker Compose running Redis + Next.js + 2 FastAPI workers)
+1. **EC2** (`m7i-flex.large` default, 8 GiB RAM, 2 vCPU, Free Tier eligible in `ap-south-1`, Amazon Linux 2023, 25 GB encrypted `gp3`, 2 GiB swap, Nginx reverse proxy, Elastic IP, Docker Compose running Redis + Next.js + 2 FastAPI workers)
 2. **S3** (Encrypted, versioned bucket storing the multi-year partitioned historical Parquet archive)
-3. **RDS MySQL** (`db.t4g.micro`, MySQL 8.0, Single-AZ in isolated subnets, DeletionProtection enabled, 7-day automated backups, Secrets Manager credentials)
+3. **RDS MySQL** (`db.t4g.micro`, MySQL 8.0, Single-AZ in isolated subnets, DeletionProtection enabled, 1-day Free Tier automated backups, Secrets Manager credentials)
 4. **Cognito** (User Pool `algosphere-users` + Web App Client `algosphere-web-client`)
 5. **IAM** (Least-privilege EC2 instance role + AWS SSM Session Manager access, or `-c use_existing_lab_role=LabRole`)
 6. **CloudWatch** (30-day Log Groups `/algosphere/backend`, `/algosphere/frontend`, `/algosphere/nginx` + CloudWatch Agent host metrics + 4 Alarms + Operations Dashboard)

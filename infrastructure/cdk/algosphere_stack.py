@@ -35,7 +35,7 @@ class AlgoSphereStack(Stack):
         construct_id: str,
         *,
         env_name: str = "production",
-        instance_type_str: str = "t3.medium",
+        instance_type_str: str = "m7i-flex.large",
         db_instance_type_str: str = "t4g.micro",
         repo_url: str = "https://github.com/neerajshetye9/algosphere-platform.git",
         repo_branch: str = "feat/aws-production-hardening",
@@ -182,7 +182,7 @@ class AlgoSphereStack(Stack):
             storage_encrypted=True,
             multi_az=False,
             publicly_accessible=False,
-            backup_retention=Duration.days(1 if not retain_data else 7),
+            backup_retention=Duration.days(1),
             deletion_protection=retain_data,
             removal_policy=RemovalPolicy.SNAPSHOT if retain_data else RemovalPolicy.DESTROY,
         )

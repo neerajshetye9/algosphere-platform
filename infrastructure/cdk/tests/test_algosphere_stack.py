@@ -28,7 +28,7 @@ def test_cdk_stack_creates_all_six_services_with_production_hardening():
 
     # 1. VPC & EC2 (cost-safe: 0 NAT Gateways, gp3 encrypted storage, EIP, IMDSv2 LaunchTemplate)
     template.resource_count_is("AWS::EC2::NatGateway", 0)
-    template.has_resource_properties("AWS::EC2::Instance", {"InstanceType": "t3.medium"})
+    template.has_resource_properties("AWS::EC2::Instance", {"InstanceType": "m7i-flex.large"})
     template.has_resource_properties(
         "AWS::EC2::LaunchTemplate",
         {"LaunchTemplateData": {"MetadataOptions": {"HttpTokens": "required"}}},
@@ -64,7 +64,7 @@ def test_cdk_stack_creates_all_six_services_with_production_hardening():
             "MultiAZ": False,
             "StorageEncrypted": True,
             "DeletionProtection": True,
-            "BackupRetentionPeriod": 7,
+            "BackupRetentionPeriod": 1,
         },
     )
     # 3 Secrets: DatabaseCredentialsSecret, AppSigningSecrets, InternalIngestionSecret

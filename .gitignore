@@ -43,6 +43,7 @@ yarn-error.log*
 infrastructure/cdk/cdk.out/
 infrastructure/cdk/.cdk.staging/
 infrastructure/cdk/.venv/
+infrastructure/cdk/cdk.context.json
 
 # Runtime caches & generated TS incremental info
 backend_data/
