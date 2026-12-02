@@ -1,8 +1,10 @@
+from collections import OrderedDict
 import os
 from typing import List, Optional, Dict, Any, Iterator
 from datetime import datetime, date
 from backend.app.market_data.historical_dataset.config import get_dataset_root, is_dataset_configured
 from backend.app.market_data.historical_dataset.discovery import DatasetDiscovery
+from backend.app.market_data.historical_dataset.storage import is_s3_uri
 from backend.app.market_data.historical_dataset.validation import DatasetValidator
 from backend.app.market_data.historical_dataset.spot_reader import HistoricalSpotReader
 from backend.app.market_data.historical_dataset.futures_reader import HistoricalFuturesReader
@@ -40,9 +42,11 @@ def validate_date_range(start_date: Optional[str], end_date: Optional[str], max_
         )
 
 class HistoricalDatasetService:
-    def __init__(self):
+    def __init__(self, cache_maxsize: int = 64):
         self._root_override: Optional[str] = None
         self._cached_readers: Dict[tuple, Any] = {}
+        self._query_cache: OrderedDict[tuple, Any] = OrderedDict()
+        self._cache_maxsize = cache_maxsize
 
     def get_root(self) -> Optional[str]:
         return self._root_override or get_dataset_root()
@@ -51,10 +55,28 @@ class HistoricalDatasetService:
         """Useful for testing against fixture directories."""
         self._root_override = root
         self._cached_readers.clear()
+        self._query_cache.clear()
 
     def is_configured(self) -> bool:
         root = self.get_root()
-        return root is not None and os.path.isdir(root)
+        if not root:
+            return False
+        if is_s3_uri(root):
+            return True
+        return os.path.isdir(root)
+
+    def _cache_get(self, key: tuple) -> Any:
+        val = self._query_cache.get(key)
+        if val is not None:
+            self._query_cache.move_to_end(key)
+        return val
+
+    def _cache_put(self, key: tuple, value: Any) -> Any:
+        self._query_cache[key] = value
+        self._query_cache.move_to_end(key)
+        while len(self._query_cache) > self._cache_maxsize:
+            self._query_cache.popitem(last=False)
+        return value
 
     def get_discovery(self) -> Optional[DatasetDiscovery]:
         root = self.get_root()
@@ -245,15 +267,24 @@ class HistoricalDatasetService:
         )
 
     def get_option_expiries(self, underlying: str = "NIFTY", monthly_only: bool = False) -> List[str]:
+        cache_key = ("expiries", underlying.upper(), monthly_only)
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return list(cached)
         reader = self.get_options_reader(underlying)
         expiries = reader.get_monthly_expiries() if monthly_only else reader.get_expiries()
-        return [e.isoformat() for e in expiries]
+        res = [e.isoformat() for e in expiries]
+        return list(self._cache_put(cache_key, res))
 
     def get_option_strikes(self, underlying: str = "NIFTY", query_date: str = "", expiry: Optional[str] = None) -> List[float]:
+        cache_key = ("strikes", underlying.upper(), query_date, expiry or "")
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return list(cached)
         reader = self.get_options_reader(underlying)
         d = datetime.strptime(query_date[:10], "%Y-%m-%d").date()
         exp_date = datetime.strptime(expiry[:10], "%Y-%m-%d").date() if expiry else None
-        return reader.get_strikes(d, expiry=exp_date)
+        return list(self._cache_put(cache_key, reader.get_strikes(d, expiry=exp_date)))
 
     def get_option_chain(
         self,
@@ -262,10 +293,14 @@ class HistoricalDatasetService:
         expiry: str = "",
         at_time: str = "15:10"
     ) -> OptionChainResponse:
+        cache_key = ("chain", underlying.upper(), query_date, expiry, at_time)
+        cached = self._cache_get(cache_key)
+        if cached is not None:
+            return cached
         reader = self.get_options_reader(underlying)
         d = datetime.strptime(query_date[:10], "%Y-%m-%d").date()
         exp = datetime.strptime(expiry[:10], "%Y-%m-%d").date()
-        return reader.get_option_chain(d, expiry=exp, at_time=at_time)
+        return self._cache_put(cache_key, reader.get_option_chain(d, expiry=exp, at_time=at_time))
 
     def get_option_contract(
         self,

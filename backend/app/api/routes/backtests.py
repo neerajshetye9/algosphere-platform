@@ -1,3 +1,4 @@
+import asyncio
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -9,9 +10,12 @@ from backend.app.schemas.schemas import (
 )
 from backend.app.backtesting.engine import BacktestEngine
 from backend.app.dependencies import get_current_user
+from backend.app.market_data.historical_dataset.service import historical_dataset_service
 from backend.app.market_data.upstox_service import upstox_service
 
 router = APIRouter(prefix="/backtests", tags=["Backtesting"])
+# Bound concurrent CPU-heavy backtests to isolate live-feed & API responsiveness
+_BACKTEST_CONCURRENCY_SEMAPHORE = asyncio.Semaphore(4)
 
 @router.post("/run", response_model=BacktestResultResponse)
 async def run_backtest(
@@ -67,16 +71,30 @@ async def run_backtest(
 
     try:
         prefetched_candles = None
-        if upstox_service.is_configured() or "|" in request.symbol:
-            prefetched_candles, _ = await upstox_service.get_candles(
-                request.symbol,
-                timeframe=request.timeframe,
-                start_date=request.start_date,
-                end_date=request.end_date,
-                limit=50000,
+        use_upstox = "|" in request.symbol or (
+            upstox_service.is_configured()
+            and upstox_service.is_user_authorized_for_upstox_distribution(current_user)
+            and not (historical_dataset_service.is_configured() and request.symbol.upper() in ("NIFTY", "NIFTY50"))
+        )
+        if use_upstox:
+            try:
+                prefetched_candles, _ = await upstox_service.get_candles(
+                    request.symbol,
+                    timeframe=request.timeframe,
+                    start_date=request.start_date,
+                    end_date=request.end_date,
+                    limit=50000,
+                )
+            except Exception:
+                if "|" in request.symbol:
+                    raise
+                prefetched_candles = None
+
+        # Execute compute-heavy backtest off the event loop under bounded concurrency
+        async with _BACKTEST_CONCURRENCY_SEMAPHORE:
+            result = await asyncio.to_thread(
+                BacktestEngine.run, request, strategy_config, candles=prefetched_candles
             )
-        # Run Backtest Engine
-        result = BacktestEngine.run(request, strategy_config, candles=prefetched_candles)
 
         # Save result record
         job.status = "COMPLETED"

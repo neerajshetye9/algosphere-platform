@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Query, HTTPException
 
 logger = logging.getLogger(__name__)
 from sqlalchemy.orm import Session
+from backend.app.config import settings
 from backend.app.database import get_db
 from backend.app.models.entities import User
 from backend.app.schemas.schemas import Candle, MarketQuote, ReplayControlRequest
@@ -15,6 +16,7 @@ from backend.app.market_data.parquet_reader import ParquetDataReader
 from backend.app.market_data.historical_dataset.service import historical_dataset_service
 from backend.app.market_data.replay import replay_manager
 from backend.app.market_data.upstox_service import upstox_service
+from backend.app.websocket.manager import ws_manager
 
 router = APIRouter(prefix="/market", tags=["Market Data"])
 
@@ -124,6 +126,29 @@ def seed_instruments_if_empty(db: Session):
     return
 
 
+@router.get("/feed-health")
+def get_market_feed_health(_: User = Depends(get_current_user)) -> Dict[str, Any]:
+    """Returns non-secret operational telemetry for the shared market-data feed & WS fanout."""
+    provider = upstox_service.feed_provider
+    worker = upstox_service.feed_worker
+    health = provider.get_health().to_dict() if provider is not None else {
+        "provider": settings.MARKET_DATA_PROVIDER,
+        "status": worker.status if worker else ("DISABLED" if not settings.UPSTOX_LIVE_FEED_ENABLED else "NOT_RUNNING"),
+        "is_leader": getattr(worker, "is_leader", False),
+        "is_stale": worker.is_stale(settings.UPSTOX_FEED_STALE_SECONDS) if worker and hasattr(worker, "is_stale") else False,
+        "last_tick_at": getattr(worker, "last_tick_at", None),
+        "ticks_received": getattr(worker, "ticks_received", 0),
+        "reconnect_count": getattr(worker, "reconnect_count", 0),
+        "auth_failure_count": getattr(worker, "auth_failure_count", 0),
+        "subscribed_keys": list(getattr(worker, "instrument_keys", [])),
+    }
+    return {
+        "feed": health,
+        "distribution_authorized": bool(settings.MARKET_DATA_DISTRIBUTION_AUTHORIZED),
+        "websocket": ws_manager.get_metrics(),
+    }
+
+
 @router.get("/instruments")
 def get_instruments(
     q: str = Query("", max_length=100),
@@ -180,6 +205,7 @@ async def get_quotes(
     resolved_meta: Dict[str, Tuple[str, str]] = {}
     fallback_ticks: Dict[str, Optional[Dict[str, Any]]] = {}
 
+    allow_upstox = upstox_service.is_user_authorized_for_upstox_distribution(current_user)
     for raw in target_inputs:
         if current_user is None and raw.upper() in LICENSED_DATASET_SYMBOLS and not upstox_service.is_configured():
             continue
@@ -188,14 +214,16 @@ async def get_quotes(
         resolved_meta[inst_key] = (raw, display_sym)
 
         tick = upstox_service.get_cached_tick(inst_key) or upstox_service.get_cached_tick(raw)
+        if tick and tick.get("source") == "UPSTOX_MARKET_FEED_V3" and not allow_upstox:
+            tick = None
         fallback_ticks[inst_key] = tick
         if tick and tick.get("last_price") and (not upstox_service.is_configured() or _is_fresh_live_tick(tick)):
             quotes.append(_quote_from_cached_tick(display_sym, tick))
-        elif inst_key not in keys_to_fetch:
+        elif inst_key not in keys_to_fetch and allow_upstox:
             keys_to_fetch.append(inst_key)
 
     returned_keys: set[str] = set()
-    if keys_to_fetch and upstox_service.is_configured():
+    if keys_to_fetch and upstox_service.is_configured() and allow_upstox:
         try:
             client = upstox_service.get_client()
             ltp_map = await client.fetch_ltp(keys_to_fetch)
@@ -228,7 +256,7 @@ async def get_quotes(
             logger.warning("Upstox LTP quote batch failed for %d keys: %s", len(keys_to_fetch), exc)
 
     missing_keys = [k for k in keys_to_fetch if k not in returned_keys]
-    if missing_keys and upstox_service.is_configured():
+    if missing_keys and upstox_service.is_configured() and allow_upstox:
         sem = asyncio.Semaphore(6)
         fb_results = await asyncio.gather(
             *[
@@ -267,7 +295,7 @@ async def get_candles(
         raise HTTPException(status_code=401, detail="Authentication required to access market candles")
 
     # Preserve test override path if an explicit test suite sets historical_dataset_service._root_override
-    if historical_dataset_service._root_override is not None:
+    if historical_dataset_service._root_override is not None or not upstox_service.is_user_authorized_for_upstox_distribution(current_user):
         try:
             return ParquetDataReader.load_candles(
                 symbol=sym_upper,
@@ -277,6 +305,11 @@ async def get_candles(
                 limit=limit,
             )
         except FileNotFoundError:
+            if not upstox_service.is_user_authorized_for_upstox_distribution(current_user):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Upstox candle distribution requires MARKET_DATA_DISTRIBUTION_AUTHORIZED=true; only approved sample datasets are available.",
+                )
             raise HTTPException(status_code=404, detail=f"Dataset for symbol '{symbol}' not found")
 
     try:
@@ -309,14 +342,20 @@ async def control_replay(
             spd = req.speed or 2.0
             tf = req.timeframe or "1m"
             prefetched_candles = None
-            if historical_dataset_service._root_override is None and (
-                upstox_service.is_configured() or "|" in sym
+            prefer_local_archive = (
+                historical_dataset_service._root_override is not None
+                or (historical_dataset_service.is_configured() and sym.upper() in ("NIFTY", "NIFTY50"))
+            )
+            if not prefer_local_archive and (
+                (upstox_service.is_configured() and upstox_service.is_user_authorized_for_upstox_distribution(current_user))
+                or "|" in sym
             ):
                 try:
                     prefetched_candles, _ = await upstox_service.get_candles(
                         sym,
                         timeframe=tf,
                         start_date=req.start_date,
+                        end_date=req.end_date,
                         limit=50000,
                     )
                 except Exception:
@@ -328,22 +367,32 @@ async def control_replay(
                 owner_id=current_user.id,
                 start_at=req.start_at,
                 candles=prefetched_candles,
+                end_date=req.end_date,
             )
             sess_status = replay_manager.get_status(session_id=session_id, owner_id=current_user.id)
             return {
                 "status": "started",
                 "session_id": session_id,
+                "run_id": sess_status.get("run_id"),
+                "parameters_digest": sess_status.get("parameters_digest"),
                 "symbol": sym,
                 "speed": spd,
                 "timeframe": tf,
                 "requested_start_date": sess_status.get("requested_start_date"),
+                "requested_end_date": sess_status.get("requested_end_date"),
                 "first_replay_timestamp": sess_status.get("first_replay_timestamp"),
                 "last_replay_timestamp": sess_status.get("last_replay_timestamp"),
+                "replay_clock": sess_status.get("replay_clock"),
                 "total_available_candles": sess_status.get("total_available_candles"),
                 "candles_loaded": sess_status.get("candles_loaded"),
                 "is_truncated": sess_status.get("is_truncated"),
                 "max_replay_limit": sess_status.get("max_replay_limit"),
             }
+        elif act == "seek":
+            if not req.seek_to:
+                raise HTTPException(status_code=400, detail="seek_to timestamp is required for seek action")
+            seek_res = replay_manager.seek(req.seek_to, session_id=session_id, owner_id=current_user.id)
+            return {"status": "seeked", "session_id": session_id, **seek_res}
         elif act == "pause":
             await replay_manager.pause(session_id=session_id, owner_id=current_user.id)
             return {"status": "paused", "session_id": session_id}

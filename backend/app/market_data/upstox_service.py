@@ -46,6 +46,9 @@ class UpstoxMarketService:
         self._candle_response_cache: Dict[Tuple[str, str, date, date, Optional[int]], Tuple[float, List[ApiCandle], Dict[str, Any]]] = {}
         self.live_quotes: Dict[str, Dict[str, Any]] = {}
         self.feed_worker: Any = None
+        self.feed_provider: Any = None
+        self.market_bus: Any = None
+        self.token_source: str = "env"
 
     def get_instrument_store(self) -> InstrumentMasterStore:
         path_key = settings.UPSTOX_INSTRUMENT_CACHE_DIR
@@ -55,6 +58,58 @@ class UpstoxMarketService:
 
     def is_configured(self) -> bool:
         return bool(settings.UPSTOX_ACCESS_TOKEN and settings.UPSTOX_ACCESS_TOKEN.strip())
+
+    def is_user_authorized_for_upstox_distribution(self, user: Any) -> bool:
+        if settings.MARKET_DATA_DISTRIBUTION_AUTHORIZED:
+            return True
+        if user is None:
+            return False
+        owner_email = (settings.MARKET_DATA_FEED_OWNER_EMAIL or "").strip().lower()
+        user_email = str(getattr(user, "email", "") or "").strip().lower()
+        if owner_email:
+            return user_email == owner_email
+        if settings.ENVIRONMENT.lower() in ("production", "prod"):
+            return bool(getattr(user, "is_superuser", False))
+        # Local/dev single-user workstation allowance
+        return True
+
+    async def reload_credentials(
+        self,
+        access_token: str,
+        *,
+        token_type: Optional[str] = None,
+        expires_at: Optional[str] = None,
+        source: str = "runtime_reload",
+        publish_bus_signal: bool = True,
+    ) -> None:
+        clean = (access_token or "").strip()
+        if not clean:
+            raise ValueError("Upstox access token cannot be empty")
+        settings.UPSTOX_ACCESS_TOKEN = clean
+        if token_type:
+            settings.UPSTOX_TOKEN_TYPE = token_type.strip().lower()
+        if expires_at is not None:
+            settings.UPSTOX_TOKEN_EXPIRES_AT = expires_at.strip()
+        self.token_source = source
+        self._candle_response_cache.clear()
+        if self._client is not None:
+            try:
+                await self._client.close()
+            except RuntimeError:
+                pass
+            self._client = None
+            self._manager = None
+            self._token_used = None
+        if self.feed_provider is not None:
+            await self.feed_provider.reload_credentials(clean, token_type=settings.UPSTOX_TOKEN_TYPE)
+        elif self.feed_worker is not None and hasattr(self.feed_worker, "reload_credentials"):
+            await self.feed_worker.reload_credentials(clean, token_type=settings.UPSTOX_TOKEN_TYPE)
+        if publish_bus_signal and self.market_bus is not None and hasattr(self.market_bus, "publish_control"):
+            await self.market_bus.publish_control({
+                "action": "RELOAD_CREDENTIALS",
+                "token_type": settings.UPSTOX_TOKEN_TYPE,
+                "source": source,
+            })
 
     def get_client(self) -> UpstoxHistoricalClient:
         if not self.is_configured():
@@ -76,7 +131,10 @@ class UpstoxMarketService:
 
     async def close(self) -> None:
         if self._client is not None:
-            await self._client.close()
+            try:
+                await self._client.close()
+            except RuntimeError:
+                pass
             self._client = None
             self._manager = None
             self._token_used = None
@@ -90,7 +148,7 @@ class UpstoxMarketService:
         return raw, None
 
     def record_live_tick(self, event: Dict[str, Any]) -> None:
-        if event.get("source") != "UPSTOX_MARKET_FEED_V3":
+        if event.get("source") not in ("UPSTOX_MARKET_FEED_V3", "SYNTHETIC_SAMPLE_FEED"):
             return
         key = str(event.get("instrument_key") or "").strip()
         sym = str(event.get("symbol") or event.get("trading_symbol") or "").strip().upper()

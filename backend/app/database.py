@@ -21,6 +21,9 @@ def ensure_schema_updates(target_engine=None) -> None:
     eng = target_engine or engine
     inspector = inspect(eng)
     expected_columns = {
+        "users": {
+            "is_superuser": "BOOLEAN DEFAULT FALSE",
+        },
         "user_preferences": {
             "brokerage_mode": "VARCHAR(30) DEFAULT 'ZERODHA_STANDARD'",
             "custom_brokerage_flat": "FLOAT DEFAULT 20.0",

@@ -1,6 +1,10 @@
 import asyncio
-import inspect
+from bisect import bisect_left
+import hashlib
 import heapq
+import inspect
+import json
+import uuid
 from typing import Dict, List, Optional, Callable, Any, Tuple
 from datetime import datetime, timedelta, timezone
 from backend.app.schemas.schemas import Candle, MarketQuote
@@ -25,6 +29,7 @@ class ReplaySession:
         self.subscribers: List[Callable[[MarketQuote], Any]] = []
         self._task: Optional[asyncio.Task] = None
         self.requested_start_date: Optional[str] = None
+        self.requested_end_date: Optional[str] = None
         self.requested_start_at: Optional[str] = None
         self.total_available_candles: int = 0
         self.candles_loaded: int = 0
@@ -32,6 +37,10 @@ class ReplaySession:
         self.max_replay_limit: int = MAX_REPLAY_CANDLES
         self.first_replay_timestamp: Optional[str] = None
         self.last_replay_timestamp: Optional[str] = None
+        self.run_id: Optional[str] = None
+        self.parameters_digest: Optional[str] = None
+        self.replay_clock: Optional[str] = None
+        self._sorted_timestamps: List[str] = []
 
     def verify_ownership(self, user_id: str) -> bool:
         return self.owner_id == user_id
@@ -50,10 +59,12 @@ class ReplaySession:
         timeframe: str = "1m",
         start_at: Optional[str] = None,
         candles: Optional[List[Candle]] = None,
+        end_date: Optional[str] = None,
     ):
         self.current_symbol = symbol
         self.timeframe = timeframe
         self.requested_start_date = start_date
+        self.requested_end_date = end_date
         normalized_start_at = self._normalize_start_at(start_at) if start_at else None
         self.requested_start_at = normalized_start_at
         effective_start_date = normalized_start_at[:10] if normalized_start_at else start_date
@@ -73,6 +84,7 @@ class ReplaySession:
             else ParquetDataReader.iter_candles(
                 symbol=symbol,
                 start_date=effective_start_date,
+                end_date=end_date,
                 timeframe=timeframe,
                 batch_size=5000,
             )
@@ -137,10 +149,12 @@ class ReplaySession:
 
         self.candles = deduped
         self.candles_loaded = len(self.candles)
+        self._sorted_timestamps = []
         self.first_replay_timestamp = self.candles[0].timestamp if self.candles else None
         self.last_replay_timestamp = self.candles[-1].timestamp if self.candles else None
         self.current_index = 0
         self.last_emitted_index = -1
+        self.replay_clock = self.first_replay_timestamp
         logger.info(
             f"Loaded {self.candles_loaded} replay candles (total available: {self.total_available_candles}, "
             f"truncated: {self.is_truncated}) for {symbol} ({timeframe}) in session {self.session_id}"
@@ -154,10 +168,22 @@ class ReplaySession:
         timeframe: str = "1m",
         start_at: Optional[str] = None,
         candles: Optional[List[Candle]] = None,
+        end_date: Optional[str] = None,
     ):
         await self.stop()
-        self.load_dataset(symbol, start_date, timeframe, start_at, candles=candles)
-        self.speed = max(0.1, min(speed, 50.0))
+        self.load_dataset(symbol, start_date, timeframe, start_at, candles=candles, end_date=end_date)
+        self.speed = max(0.1, min(speed, 500.0))
+        self.run_id = str(uuid.uuid4())
+        params_payload = {
+            "symbol": symbol,
+            "timeframe": timeframe,
+            "start_date": start_date,
+            "end_date": end_date,
+            "start_at": self.requested_start_at,
+            "speed": self.speed,
+            "candles_loaded": self.candles_loaded,
+        }
+        self.parameters_digest = hashlib.sha256(json.dumps(params_payload, sort_keys=True).encode()).hexdigest()[:16]
         self.is_running = True
         self.is_paused = False
         self._task = asyncio.create_task(self._replay_loop())
@@ -184,13 +210,41 @@ class ReplaySession:
         logger.info(f"Replay stopped in session {self.session_id} (owner: {self.owner_id})")
 
     def set_speed(self, speed: float):
-        self.speed = max(0.1, min(speed, 50.0))
+        self.speed = max(0.1, min(speed, 500.0))
         logger.info(f"Replay speed set to {self.speed}x in session {self.session_id} (owner: {self.owner_id})")
+
+    def seek(self, target_timestamp: str) -> Dict[str, Any]:
+        """Seeks replay cursor cleanly to the first loaded bar >= target_timestamp in O(log N)."""
+        if not self.candles:
+            raise ValueError("Cannot seek: no replay candles loaded in session")
+        if not self._sorted_timestamps:
+            keys: List[str] = []
+            for c in self.candles:
+                try:
+                    keys.append(self._normalize_start_at(c.timestamp))
+                except Exception:
+                    keys.append(c.timestamp)
+            self._sorted_timestamps = keys
+        try:
+            norm_target = self._normalize_start_at(target_timestamp)
+        except Exception:
+            norm_target = target_timestamp
+        idx = bisect_left(self._sorted_timestamps, norm_target)
+        idx = max(0, min(idx, len(self.candles) - 1))
+        self.current_index = idx
+        self.last_emitted_index = idx - 1
+        self.replay_clock = self.candles[idx].timestamp
+        return {
+            "current_index": self.current_index,
+            "replay_clock": self.replay_clock,
+        }
 
     def get_status(self) -> Dict[str, Any]:
         return {
             "session_id": self.session_id,
             "owner_id": self.owner_id,
+            "run_id": self.run_id,
+            "parameters_digest": self.parameters_digest,
             "symbol": self.current_symbol,
             "timeframe": self.timeframe,
             "speed": self.speed,
@@ -198,9 +252,11 @@ class ReplaySession:
             "is_paused": self.is_paused,
             "current_index": self.current_index,
             "last_emitted_index": self.last_emitted_index,
+            "replay_clock": self.replay_clock,
             "total_candles": len(self.candles),
             "progress_pct": round((self.current_index / len(self.candles)) * 100.0, 2) if self.candles else 0.0,
             "requested_start_date": self.requested_start_date,
+            "requested_end_date": self.requested_end_date,
             "requested_start_at": self.requested_start_at,
             "first_replay_timestamp": self.first_replay_timestamp,
             "last_replay_timestamp": self.last_replay_timestamp,
@@ -226,6 +282,7 @@ class ReplaySession:
 
             candle = self.candles[self.current_index]
             self.last_emitted_index = self.current_index
+            self.replay_clock = candle.timestamp
             prev_candle = self.candles[self.current_index - 1] if self.current_index > 0 else candle
 
             change = round(candle.close - prev_candle.close, 2)
@@ -257,8 +314,10 @@ class ReplaySession:
                     logger.error(f"Error in replay subscriber callback: {e}")
 
             self.current_index += 1
-            delay = 1.0 / self.speed
-            await asyncio.sleep(delay)
+            if self.speed >= 200.0:
+                await asyncio.sleep(0)
+            else:
+                await asyncio.sleep(1.0 / self.speed)
 
         self.is_running = False
         logger.info(f"Replay finished for {self.current_symbol} in session {self.session_id}")
@@ -352,9 +411,14 @@ class MarketReplayManager:
         owner_id: str = "system",
         start_at: Optional[str] = None,
         candles: Optional[List[Candle]] = None,
+        end_date: Optional[str] = None,
     ):
         sess = self.get_or_create_session(session_id, owner_id=owner_id)
-        await sess.start(symbol, start_date, speed, timeframe, start_at=start_at, candles=candles)
+        await sess.start(symbol, start_date, speed, timeframe, start_at=start_at, candles=candles, end_date=end_date)
+
+    def seek(self, target_timestamp: str, session_id: str = "default", owner_id: str = "system") -> Dict[str, Any]:
+        sess = self.get_session(session_id, owner_id=owner_id)
+        return sess.seek(target_timestamp)
 
     async def pause(self, session_id: str = "default", owner_id: str = "system"):
         sess = self.get_session(session_id, owner_id=owner_id)

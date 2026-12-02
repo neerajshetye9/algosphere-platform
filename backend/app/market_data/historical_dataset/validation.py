@@ -19,10 +19,10 @@ class DatasetValidator:
             self.discovery = root
             self.root = self.discovery.root
         else:
-            self.root = os.path.abspath(root)
-            self.discovery = discovery or DatasetDiscovery(self.root)
+            self.discovery = discovery or DatasetDiscovery(root)
+            self.root = self.discovery.root
 
-        self.manifest = ManifestManager(self.root)
+        self.manifest = ManifestManager(self.root, storage=self.discovery.storage)
 
     def _validate_root(
         self,
@@ -106,7 +106,7 @@ class DatasetValidator:
         has_futures = r.has_futures(u)
 
         opt_glob = r.get_options_glob(u)
-        files_on_disk = sorted(glob.glob(opt_glob))
+        files_on_disk = sorted(r.storage.glob_pattern(opt_glob))
 
         # Check category availability
         category_status = f"Categories in {r.name} for {u} — Spot: {has_spot}, Futures: {has_futures}, Options: {has_options}"
@@ -126,7 +126,7 @@ class DatasetValidator:
 
             # 4. Parquet Schema & Content Sanity Checks
             try:
-                lf = pl.scan_parquet(opt_glob, hive_partitioning=True)
+                lf = r.storage.scan_parquet(files_on_disk, hive_partitioning=True)
                 schema = lf.collect_schema()
                 col_names = set(schema.names())
 

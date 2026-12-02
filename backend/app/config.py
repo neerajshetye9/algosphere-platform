@@ -20,22 +20,38 @@ class Settings(BaseSettings):
 
     # Database
     DATABASE_URL: str = "sqlite:///./algosphere.db"
+    AUTO_RUN_CREATE_ALL: Optional[bool] = None
 
     # AWS
     AWS_REGION: str = "ap-south-1"
     S3_MARKET_DATA_BUCKET: str = "algosphere-market-data"
+    AWS_SSM_UPSTOX_TOKEN_PARAM: str = "/algosphere/prod/upstox-access-token"
+    AWS_SECRETS_APP_CONFIG_ID: str = "algosphere/prod/app-secrets"
+    AWS_SECRETS_DB_CREDENTIALS_ID: str = "algosphere/database/credentials"
+    AWS_LOAD_RUNTIME_SECRETS: bool = False
     LOCAL_PARQUET_DIR: str = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "../../../data-pipelines/sample_data")
     )
-    # Historical Multi-Asset Dataset Root (e.g. NIFTY / BANKNIFTY / SENSEX partitioned options/futures/spot)
+    # Historical Multi-Asset Dataset Root (local path or s3://<bucket>/<prefix>)
     HISTORICAL_DATA_ROOT: Optional[str] = None
     DYNAMODB_PORTFOLIO_TABLE: str = "algosphere-portfolios"
     USE_DYNAMODB_FOR_PORTFOLIO: bool = False
     SQS_MARKET_DATA_QUEUE_URL: str = ""
 
-    # Upstox is a market-data-only provider. Never use this token for orders.
+    # Market Data Distribution Governance & Upstox Provider (market-data-only; NEVER used for orders)
+    MARKET_DATA_DISTRIBUTION_AUTHORIZED: bool = False
+    MARKET_DATA_PROVIDER: str = "upstox"  # "upstox" | "synthetic"
+    MARKET_DATA_FEED_OWNER_EMAIL: str = ""
+    UPSTOX_API_KEY: str = ""
+    UPSTOX_API_SECRET: str = ""
+    UPSTOX_REDIRECT_URI: str = ""
+    UPSTOX_TOKEN_TYPE: str = "standard"  # "standard" (daily 03:30 IST expiry) | "analytics" (long-lived read-only)
+    UPSTOX_TOKEN_EXPIRES_AT: str = ""
     UPSTOX_ACCESS_TOKEN: str = ""
     UPSTOX_LIVE_FEED_ENABLED: bool = False
+    UPSTOX_NOTIFIER_WEBHOOK_ENABLED: bool = False
+    UPSTOX_WEBHOOK_SECRET: str = ""
+    UPSTOX_FEED_STALE_SECONDS: int = 30
     UPSTOX_MARKET_DATA_INSTRUMENT_KEYS: str = ""
     UPSTOX_MARKET_DATA_MODE: str = "ltpc"
     UPSTOX_MARKET_DATA_SYMBOL_MAP: str = ""
@@ -48,7 +64,35 @@ class Settings(BaseSettings):
     COGNITO_USER_POOL_ID: str = ""
     COGNITO_APP_CLIENT_ID: str = ""
     COGNITO_REGION: str = "ap-south-1"
+    COGNITO_DOMAIN: str = ""
     USE_COGNITO: bool = False
+
+    def should_auto_create_tables(self) -> bool:
+        if self.AUTO_RUN_CREATE_ALL is not None:
+            return bool(self.AUTO_RUN_CREATE_ALL)
+        return self.ENVIRONMENT.lower() not in ("production", "prod")
+
+    def get_sensitive_values(self) -> List[str]:
+        vals: List[str] = []
+        for raw in (
+            self.SECRET_KEY,
+            self.INTERNAL_INGESTION_SECRET,
+            self.UPSTOX_ACCESS_TOKEN,
+            self.UPSTOX_API_SECRET,
+            self.UPSTOX_WEBHOOK_SECRET,
+        ):
+            if raw and len(raw.strip()) >= 8:
+                vals.append(raw.strip())
+        if "://" in self.DATABASE_URL and "@" in self.DATABASE_URL:
+            try:
+                creds = self.DATABASE_URL.split("://", 1)[1].split("@", 1)[0]
+                if ":" in creds:
+                    pwd = creds.split(":", 1)[1]
+                    if pwd and len(pwd) >= 4:
+                        vals.append(pwd)
+            except Exception:
+                pass
+        return vals
 
     # CORS
     CORS_ORIGINS: List[str] = [

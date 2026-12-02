@@ -6,6 +6,7 @@ from backend.app.schemas.schemas import (
     UserCreate, UserLogin, TokenResponse, UserResponse,
     UserPreferenceUpdate, UserChartStateUpdate, UserChartStateResponse
 )
+from backend.app.config import settings
 from backend.app.core.security import hash_password, verify_password, create_access_token
 from backend.app.dependencies import get_current_user
 
@@ -18,6 +19,7 @@ def _build_user_response(user: User, pref: UserPreference | None) -> UserRespons
         email=user.email,
         full_name=user.full_name,
         is_active=user.is_active,
+        is_superuser=bool(getattr(user, "is_superuser", False)),
         created_at=user.created_at,
         default_timeframe=pref.default_timeframe if pref else "5m",
         theme=pref.theme if pref else "dark",
@@ -79,6 +81,21 @@ def login(login_in: UserLogin, db: Session = Depends(get_db)):
         email=user.email,
         full_name=user.full_name
     )
+
+
+@router.get("/config")
+def get_auth_config():
+    """Returns non-secret authentication and market-data governance metadata for frontend login UI."""
+    return {
+        "auth_mode": "cognito" if settings.USE_COGNITO else "local",
+        "use_cognito": bool(settings.USE_COGNITO),
+        "cognito_region": settings.COGNITO_REGION,
+        "cognito_user_pool_id": settings.COGNITO_USER_POOL_ID if settings.USE_COGNITO else "",
+        "cognito_app_client_id": settings.COGNITO_APP_CLIENT_ID if settings.USE_COGNITO else "",
+        "cognito_domain": settings.COGNITO_DOMAIN if settings.USE_COGNITO else "",
+        "market_data_distribution_authorized": bool(settings.MARKET_DATA_DISTRIBUTION_AUTHORIZED),
+        "market_data_provider": settings.MARKET_DATA_PROVIDER,
+    }
 
 
 @router.get("/me", response_model=UserResponse)

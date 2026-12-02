@@ -1,7 +1,8 @@
+import base64
 import re
 from typing import List, Optional
 from datetime import date, datetime
-from fastapi import APIRouter, Depends, Query, HTTPException, status
+from fastapi import APIRouter, Depends, Query, HTTPException, Response, status
 from backend.app.dependencies import get_current_user
 from backend.app.models.entities import User
 from backend.app.market_data.historical_dataset.service import historical_dataset_service
@@ -84,6 +85,24 @@ def _validate_date_window(s_d: Optional[date], e_d: Optional[date], s_str: Optio
                 detail=f"Requested date range spans {span} days, which exceeds the maximum allowed window of {max_days} days. Please narrow the date range or paginate requests."
             )
 
+def _decode_cursor(cursor: Optional[str], fallback_offset: int) -> int:
+    if not cursor:
+        return fallback_offset
+    try:
+        raw = base64.urlsafe_b64decode(cursor.encode("ascii")).decode("ascii")
+        val = int(raw.split(":", 1)[-1])
+        return max(0, val)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid pagination cursor")
+
+
+def _encode_next_cursor(offset: int, limit: int, returned_count: int) -> Optional[str]:
+    if returned_count < limit:
+        return None
+    next_offset = offset + returned_count
+    return base64.urlsafe_b64encode(f"offset:{next_offset}".encode("ascii")).decode("ascii")
+
+
 @router.get("/availability", response_model=DatasetAvailabilityResponse)
 def get_dataset_availability(current_user: User = Depends(get_current_user)):
     """Returns dataset configuration status, discovered underlyings, and storage coverage."""
@@ -122,11 +141,13 @@ def validate_dataset(
 
 @router.get("/spot/points", response_model=List[SpotPointItem])
 def get_spot_points(
+    response: Response,
     underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying name (e.g. NIFTY)"),
     start_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="Start date (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="End date (YYYY-MM-DD)"),
     limit: int = Query(500, ge=1, le=5000, description="Max points to return"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
+    cursor: Optional[str] = Query(None, description="Opaque pagination cursor"),
     current_user: User = Depends(get_current_user)
 ):
     """
@@ -137,6 +158,7 @@ def get_spot_points(
     e_d = _validate_date(end_date, "end_date")
     _validate_date_window(s_d, e_d, start_date, end_date)
     _ensure_dataset_configured()
+    eff_offset = _decode_cursor(cursor, offset)
 
     try:
         points = historical_dataset_service.get_spot_points(
@@ -144,10 +166,13 @@ def get_spot_points(
             start_date=start_date,
             end_date=end_date,
             limit=limit,
-            offset=offset
+            offset=eff_offset
         )
         if not points:
             raise HTTPException(status_code=404, detail=f"No spot points found for {underlying} in the specified date range.")
+        next_cur = _encode_next_cursor(eff_offset, limit, len(points))
+        if next_cur:
+            response.headers["X-Next-Cursor"] = next_cur
         return points
     except ValueError as e:
         raise HTTPException(status_code=400, detail=_sanitize_error(e))
@@ -158,12 +183,14 @@ def get_spot_points(
 
 @router.get("/spot", response_model=List[Candle])
 def get_spot_candles(
+    response: Response,
     underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying name (e.g. NIFTY)"),
     timeframe: str = Query("1m", description="Candle timeframe: 1m, 5m, 15m, 30m, 1h, 1d"),
     start_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="Start date (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="End date (YYYY-MM-DD)"),
     limit: int = Query(500, ge=1, le=5000, description="Max candles to return"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
+    cursor: Optional[str] = Query(None, description="Opaque pagination cursor"),
     current_user: User = Depends(get_current_user)
 ):
     """
@@ -175,6 +202,7 @@ def get_spot_candles(
     e_d = _validate_date(end_date, "end_date")
     _validate_date_window(s_d, e_d, start_date, end_date)
     _ensure_dataset_configured()
+    eff_offset = _decode_cursor(cursor, offset)
 
     try:
         candles = historical_dataset_service.get_spot_candles(
@@ -183,10 +211,13 @@ def get_spot_candles(
             end_date=end_date,
             timeframe=timeframe,
             limit=limit,
-            offset=offset
+            offset=eff_offset
         )
         if not candles:
             raise HTTPException(status_code=404, detail=f"No spot data found for {underlying} in the specified date range.")
+        next_cur = _encode_next_cursor(eff_offset, limit, len(candles))
+        if next_cur:
+            response.headers["X-Next-Cursor"] = next_cur
         return candles
     except ValueError as e:
         raise HTTPException(status_code=400, detail=_sanitize_error(e))
@@ -197,12 +228,14 @@ def get_spot_candles(
 
 @router.get("/futures", response_model=List[FuturesBarItem])
 def get_futures(
+    response: Response,
     underlying: str = Query("NIFTY", pattern=UNDERLYING_REGEX, description="Underlying symbol"),
     expiry: Optional[str] = Query(None, pattern=DATE_REGEX, description="Futures expiry date (YYYY-MM-DD)"),
     start_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="Start date (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, pattern=DATE_REGEX, description="End date (YYYY-MM-DD)"),
     limit: int = Query(500, ge=1, le=5000, description="Max bars to return"),
     offset: int = Query(0, ge=0, description="Pagination offset"),
+    cursor: Optional[str] = Query(None, description="Opaque pagination cursor"),
     current_user: User = Depends(get_current_user)
 ):
     """Retrieves futures contract minute bars with open interest and expiry metadata."""
@@ -211,6 +244,7 @@ def get_futures(
     e_d = _validate_date(end_date, "end_date")
     _validate_date_window(s_d, e_d, start_date, end_date)
     _ensure_dataset_configured()
+    eff_offset = _decode_cursor(cursor, offset)
 
     try:
         bars = historical_dataset_service.get_futures_bars(
@@ -219,10 +253,13 @@ def get_futures(
             start_date=start_date,
             end_date=end_date,
             limit=limit,
-            offset=offset
+            offset=eff_offset
         )
         if not bars:
             raise HTTPException(status_code=404, detail=f"No futures bars found for {underlying}.")
+        next_cur = _encode_next_cursor(eff_offset, limit, len(bars))
+        if next_cur:
+            response.headers["X-Next-Cursor"] = next_cur
         return bars
     except ValueError as e:
         raise HTTPException(status_code=400, detail=_sanitize_error(e))

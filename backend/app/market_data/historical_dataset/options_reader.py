@@ -42,29 +42,31 @@ class HistoricalOptionsReader:
     ):
         if isinstance(root, DatasetDiscovery):
             self.discovery = root
+            self.storage = root.storage
             self.root = self.discovery.root
         else:
-            self.root = os.path.abspath(root)
-            self.discovery = discovery or DatasetDiscovery(self.root)
+            self.discovery = discovery or DatasetDiscovery(root)
+            self.storage = self.discovery.storage
+            self.root = self.discovery.root
 
         self.underlying = underlying.upper()
-        self.opt_dir = os.path.join(self.root, "options", f"underlying={self.underlying}")
-        self.opt_glob = os.path.join(self.opt_dir, "year=*", "month=*", "part.parquet")
+        self.opt_dir = self.storage.join(self.root, "options", f"underlying={self.underlying}")
+        self.opt_glob = self.storage.join(self.opt_dir, "year=*", "month=*", "part.parquet")
 
     def _get_options_files(self) -> List[str]:
-        """Resolves all part.parquet files across discovered roots, deduplicating by real path."""
+        """Resolves all part.parquet files across discovered roots, deduplicating identical keys/paths."""
         seen_realpaths = set()
         files = []
         matching_roots = self.discovery.get_roots_for_underlying(self.underlying)
         for r in matching_roots:
-            for f in glob.glob(r.get_options_glob(self.underlying)):
-                rp = os.path.realpath(f)
+            for f in r.storage.glob_pattern(r.get_options_glob(self.underlying)):
+                rp = f if r.storage.is_s3 else os.path.realpath(f)
                 if rp not in seen_realpaths:
                     seen_realpaths.add(rp)
                     files.append(f)
         if not files:
-            for f in glob.glob(self.opt_glob):
-                rp = os.path.realpath(f)
+            for f in self.storage.glob_pattern(self.opt_glob):
+                rp = f if self.storage.is_s3 else os.path.realpath(f)
                 if rp not in seen_realpaths:
                     seen_realpaths.add(rp)
                     files.append(f)
@@ -79,7 +81,7 @@ class HistoricalOptionsReader:
         files = self._get_options_files()
         if not files:
             return pl.LazyFrame()
-        return _with_derived(pl.scan_parquet(files, hive_partitioning=True))
+        return _with_derived(self.storage.scan_parquet(files, hive_partitioning=True))
 
     def _month_file(self, d: date) -> Optional[str]:
         """
@@ -88,7 +90,7 @@ class HistoricalOptionsReader:
         """
         root = self.discovery.get_root_for_year(self.underlying, d.year, month=d.month)
         if root:
-            p = os.path.join(
+            p = root.storage.join(
                 root.root_path,
                 "options",
                 f"underlying={self.underlying}",
@@ -96,23 +98,23 @@ class HistoricalOptionsReader:
                 f"month={d.month:02d}",
                 "part.parquet"
             )
-            if os.path.exists(p):
+            if root.storage.exists(p):
                 return p
 
         # Fallback to direct path
-        p = os.path.join(
+        p = self.storage.join(
             self.opt_dir,
             f"year={d.year}",
             f"month={d.month:02d}",
             "part.parquet"
         )
-        return p if os.path.exists(p) else None
+        return p if self.storage.exists(p) else None
 
     def _month_glob(self, d: date) -> str:
         mf = self._month_file(d)
         if mf:
             return mf
-        return os.path.join(
+        return self.storage.join(
             self.opt_dir,
             f"year={d.year}",
             f"month={d.month:02d}",
@@ -125,7 +127,7 @@ class HistoricalOptionsReader:
         if not files:
             return []
         days = (
-            pl.scan_parquet(files)
+            self.storage.scan_parquet(files)
             .select("date")
             .unique()
             .collect()
@@ -140,7 +142,7 @@ class HistoricalOptionsReader:
         if not files:
             return []
         e = (
-            pl.scan_parquet(files)
+            self.storage.scan_parquet(files)
             .select("expiry")
             .unique()
             .collect()
@@ -161,9 +163,10 @@ class HistoricalOptionsReader:
 
     def get_strikes(self, d: date, expiry: Optional[date] = None) -> List[float]:
         mf = self._month_file(d)
-        if not mf or not os.path.exists(mf):
+        if not mf or not self.storage.exists(mf):
             return []
-        q = pl.scan_parquet(mf).filter(pl.col("date") == d)
+        cols = ["date", "strike"] + (["expiry"] if expiry is not None else [])
+        q = self.storage.scan_parquet(mf).select(cols).filter(pl.col("date") == d)
         if expiry is not None:
             q = q.filter(pl.col("expiry") == expiry)
         res = q.select("strike").unique().collect().get_column("strike").sort().to_list()
@@ -186,11 +189,11 @@ class HistoricalOptionsReader:
             raise ValueError(f"Invalid strike price {strike}. Must be positive.")
 
         mf = self._month_file(d)
-        if not mf or not os.path.exists(mf):
+        if not mf or not self.storage.exists(mf):
             return []
 
         q = (
-            pl.scan_parquet(mf)
+            self.storage.scan_parquet(mf)
             .filter(
                 (pl.col("date") == d)
                 & (pl.col("expiry") == expiry)
@@ -236,7 +239,7 @@ class HistoricalOptionsReader:
                     continue
                 if end_date and (y > end_date.year or (y == end_date.year and m > end_date.month)):
                     continue
-                p = os.path.join(
+                p = r.storage.join(
                     r.root_path,
                     "options",
                     f"underlying={self.underlying}",
@@ -244,14 +247,14 @@ class HistoricalOptionsReader:
                     f"month={m:02d}",
                     "part.parquet"
                 )
-                if os.path.exists(p):
+                if r.storage.exists(p):
                     candidate_files.append(p)
 
         if not candidate_files:
             return []
 
         q = (
-            pl.scan_parquet(candidate_files)
+            self.storage.scan_parquet(candidate_files)
             .filter(
                 (pl.col("expiry") == expiry)
                 & (pl.col("strike") == strike)
@@ -314,7 +317,7 @@ class HistoricalOptionsReader:
                     continue
                 if end_date and (y > end_date.year or (y == end_date.year and m > end_date.month)):
                     continue
-                p = os.path.join(
+                p = r.storage.join(
                     r.root_path,
                     "options",
                     f"underlying={self.underlying}",
@@ -322,8 +325,8 @@ class HistoricalOptionsReader:
                     f"month={m:02d}",
                     "part.parquet"
                 )
-                if os.path.exists(p):
-                    rp = os.path.realpath(p)
+                if r.storage.exists(p):
+                    rp = p if r.storage.is_s3 else os.path.realpath(p)
                     if rp not in seen_realpaths:
                         seen_realpaths.add(rp)
                         candidate_files.append((y, m, p))
@@ -334,7 +337,7 @@ class HistoricalOptionsReader:
 
         for _, _, p in candidate_files:
             q = (
-                pl.scan_parquet(p)
+                self.storage.scan_parquet(p)
                 .filter(
                     (pl.col("expiry") == expiry)
                     & (pl.col("strike") == strike)
@@ -437,7 +440,7 @@ class HistoricalOptionsReader:
 
         hh, mm = (int(x) for x in at_time.split(":"))
         mf = self._month_file(d)
-        if not mf or not os.path.exists(mf):
+        if not mf or not self.storage.exists(mf):
             return OptionChainResponse(
                 underlying=self.underlying,
                 date=d.isoformat(),
@@ -448,7 +451,7 @@ class HistoricalOptionsReader:
             )
 
         q = (
-            pl.scan_parquet(mf)
+            self.storage.scan_parquet(mf)
             .filter((pl.col("date") == d) & (pl.col("expiry") == expiry))
             .filter((pl.col("ts").dt.hour() == hh) & (pl.col("ts").dt.minute() == mm))
         )
@@ -535,11 +538,12 @@ class HistoricalOptionsReader:
 
         hh, mm = (int(x) for x in at_time.split(":"))
         mf = self._month_file(d)
-        if not mf or not os.path.exists(mf):
+        if not mf or not self.storage.exists(mf):
             return None
 
         q = (
-            pl.scan_parquet(mf)
+            self.storage.scan_parquet(mf)
+            .select(["date", "expiry", "ts", "strike", "right", "forward"])
             .filter((pl.col("date") == d) & (pl.col("expiry") == expiry))
             .filter((pl.col("ts").dt.hour() == hh) & (pl.col("ts").dt.minute() == mm))
         )
@@ -580,11 +584,11 @@ class HistoricalOptionsReader:
             raise ValueError(f"Invalid strike price {strike}. Must be positive.")
 
         mf = self._month_file(d)
-        if not mf or not os.path.exists(mf):
+        if not mf or not self.storage.exists(mf):
             return []
 
         q = (
-            pl.scan_parquet(mf)
+            self.storage.scan_parquet(mf)
             .filter(
                 (pl.col("date") == d)
                 & (pl.col("expiry") == expiry)
@@ -658,10 +662,15 @@ class HistoricalOptionsReader:
     # ---------------------------------------------------------------- Expiry Depth
     def get_expiry_depth(self, d: date) -> List[ExpiryDepthItem]:
         mf = self._month_file(d)
-        if not mf or not os.path.exists(mf):
+        if not mf or not self.storage.exists(mf):
             return []
 
-        df = pl.scan_parquet(mf).filter(pl.col("date") == d).collect()
+        df = (
+            self.storage.scan_parquet(mf)
+            .select(["date", "expiry", "strike", "forward", "volume"])
+            .filter(pl.col("date") == d)
+            .collect()
+        )
         if df.is_empty():
             return []
 

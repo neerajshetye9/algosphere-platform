@@ -23,6 +23,11 @@ from backend.app.api.routes.analytics import router as analytics_router
 from backend.app.api.routes.historical import router as historical_router
 from backend.app.api.routes.upstox_data import router as upstox_data_router, close_upstox_historical_client
 from backend.app.paper_trading.engine import PaperTradingEngine
+from backend.app.integrations.aws_credentials import (
+    hydrate_runtime_credentials_from_aws,
+    load_upstox_token_from_ssm,
+)
+from backend.app.market_data.providers import SyntheticSampleFeedProvider, UpstoxFeedProvider
 from backend.app.market_data.redis_bus import InProcessMarketDataBus, RedisMarketDataBus
 from backend.app.market_data.upstox_feed import UpstoxFeedWorker
 from backend.app.market_data.upstox_instruments import InstrumentMasterStore
@@ -62,12 +67,30 @@ def _resolve_feed_keys(base_keys: list[str], extra_symbols: list[str], store: In
 
 
 async def _sync_live_feed_subscriptions() -> None:
+    provider = upstox_service.feed_provider
     worker = upstox_service.feed_worker
-    if not worker:
+    local_syms = ws_manager.get_active_symbols()
+    bus = upstox_service.market_bus
+    if bus is not None and hasattr(bus, "set_subscriptions") and local_syms:
+        try:
+            existing = await bus.get_subscriptions()
+            merged = list(dict.fromkeys(list(existing) + list(local_syms)))
+            await bus.set_subscriptions(merged)
+            await bus.publish_control({"action": "SYNC_SUBSCRIPTIONS"})
+        except Exception:
+            logger.debug("Redis subscription propagation skipped", exc_info=True)
+
+    target = provider or worker
+    if not target:
         return
     configured_keys = [k.strip() for k in settings.UPSTOX_MARKET_DATA_INSTRUMENT_KEYS.split(",") if k.strip()]
-    active_syms = ws_manager.get_active_symbols()
-    if not configured_keys and not active_syms:
+    shared_syms: list[str] = list(local_syms)
+    if bus is not None and hasattr(bus, "get_subscriptions"):
+        try:
+            shared_syms = list(dict.fromkeys(list(local_syms) + list(await bus.get_subscriptions())))
+        except Exception:
+            pass
+    if not configured_keys and not shared_syms:
         configured_keys = [
             "NSE_INDEX|Nifty 50",
             "NSE_INDEX|Nifty Bank",
@@ -77,19 +100,24 @@ async def _sync_live_feed_subscriptions() -> None:
             "NSE_EQ|INE040A01034",
         ]
     store = upstox_service.get_instrument_store()
-    keys, symbols, aliases, exchanges = _resolve_feed_keys(configured_keys, active_syms, store)
-    worker.instrument_symbols.update(symbols)
-    worker.instrument_aliases.update(aliases)
-    worker.instrument_exchanges.update(exchanges)
-    await worker.sync_subscriptions(keys)
+    keys, symbols, aliases, exchanges = _resolve_feed_keys(configured_keys, shared_syms, store)
+    if worker is not None:
+        worker.instrument_symbols.update(symbols)
+        worker.instrument_aliases.update(aliases)
+        worker.instrument_exchanges.update(exchanges)
+    await target.sync_subscriptions(keys)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: create DB tables & safely apply additive schema updates
-    logger.info("Initializing AlgoSphere database tables...")
-    Base.metadata.create_all(bind=engine)
-    ensure_schema_updates(engine)
+    hydrate_runtime_credentials_from_aws()
+
+    if settings.should_auto_create_tables():
+        logger.info("Initializing AlgoSphere database tables (auto schema mode)...")
+        Base.metadata.create_all(bind=engine)
+        ensure_schema_updates(engine)
+    else:
+        logger.info("Production migration mode active: skipping Base.metadata.create_all(); expecting Alembic head.")
 
     db = SessionLocal()
     try:
@@ -133,17 +161,22 @@ async def lifespan(app: FastAPI):
     replay_manager.subscribe(on_replay_quote)
     market_bus = None
     market_bus_task = None
+    control_bus_task = None
     feed_worker = None
+    feed_provider = None
     feed_worker_task = None
 
-    use_live_feed = bool(settings.UPSTOX_LIVE_FEED_ENABLED and settings.UPSTOX_ACCESS_TOKEN)
-    if settings.REDIS_URL or use_live_feed:
+    provider_mode = (settings.MARKET_DATA_PROVIDER or "upstox").strip().lower()
+    use_upstox_feed = bool(provider_mode == "upstox" and settings.UPSTOX_LIVE_FEED_ENABLED and settings.UPSTOX_ACCESS_TOKEN)
+    use_synthetic_feed = bool(provider_mode == "synthetic" and settings.UPSTOX_LIVE_FEED_ENABLED)
+    if settings.REDIS_URL or use_upstox_feed or use_synthetic_feed:
         try:
             market_bus = (
                 RedisMarketDataBus(settings.REDIS_URL)
                 if settings.REDIS_URL
                 else InProcessMarketDataBus()
             )
+            upstox_service.market_bus = market_bus
 
             async def consume_live_market_bus():
                 delay = 1
@@ -160,28 +193,95 @@ async def lifespan(app: FastAPI):
                         await asyncio.sleep(delay)
                         delay = min(delay * 2, 30)
 
+            async def consume_control_bus():
+                delay = 1
+                while True:
+                    try:
+                        async for cmd in market_bus.listen_control():
+                            act = cmd.get("action")
+                            if act == "SYNC_SUBSCRIPTIONS":
+                                await _sync_live_feed_subscriptions()
+                            elif act == "RELOAD_CREDENTIALS" and settings.AWS_LOAD_RUNTIME_SECRETS:
+                                ssm_tok = load_upstox_token_from_ssm()
+                                if ssm_tok and ssm_tok.get("access_token"):
+                                    await upstox_service.reload_credentials(
+                                        ssm_tok["access_token"],
+                                        token_type=ssm_tok.get("token_type", "standard"),
+                                        expires_at=ssm_tok.get("expires_at", ""),
+                                        source="bus_control",
+                                        publish_bus_signal=False,
+                                    )
+                        delay = 1
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.debug("Control bus listener retrying", exc_info=True)
+                        await asyncio.sleep(delay)
+                        delay = min(delay * 2, 15)
+
             market_bus_task = asyncio.create_task(consume_live_market_bus())
+            control_bus_task = asyncio.create_task(consume_control_bus())
             logger.info(
-                "Market-data fanout enabled via %s",
+                "Market-data fanout enabled via %s (provider=%s, distribution_authorized=%s)",
                 "Redis" if settings.REDIS_URL else "in-process bus",
+                provider_mode,
+                settings.MARKET_DATA_DISTRIBUTION_AUTHORIZED,
             )
 
-            if settings.UPSTOX_LIVE_FEED_ENABLED:
+            configured_keys = [
+                key.strip() for key in settings.UPSTOX_MARKET_DATA_INSTRUMENT_KEYS.split(",") if key.strip()
+            ]
+            if not configured_keys:
+                configured_keys = [
+                    "NSE_INDEX|Nifty 50",
+                    "NSE_INDEX|Nifty Bank",
+                    "NSE_EQ|INE002A01018",
+                    "NSE_EQ|INE467B01029",
+                    "NSE_EQ|INE009A01021",
+                    "NSE_EQ|INE040A01034",
+                ]
+
+            async def process_live_paper_tick(event):
+                upstox_service.record_live_tick(event)
+                symbol = event.get("symbol")
+                inst_key = event.get("instrument_key")
+                price = event.get("last_price")
+                if not symbol or not isinstance(price, (int, float)) or price <= 0:
+                    return
+                bids = event.get("bid") or []
+                asks = event.get("ask") or []
+                best_bid = float(bids[0]["price"]) if bids and bids[0].get("price") else None
+                best_ask = float(asks[0]["price"]) if asks and asks[0].get("price") else None
+
+                def apply_tick():
+                    db = SessionLocal()
+                    try:
+                        PaperTradingEngine.process_market_tick(
+                            db,
+                            symbol=str(symbol),
+                            current_market_price=float(price),
+                            source="UPSTOX_MARKET_FEED_V3_PAPER_SIM",
+                            timestamp=event.get("market_timestamp"),
+                            instrument_key=str(inst_key) if inst_key else None,
+                            bid_price=best_bid,
+                            ask_price=best_ask,
+                        )
+                    finally:
+                        db.close()
+
+                await asyncio.to_thread(apply_tick)
+
+            if use_synthetic_feed:
+                feed_provider = SyntheticSampleFeedProvider(market_bus, instrument_keys=configured_keys)
+                feed_provider.set_on_tick(process_live_paper_tick)
+                upstox_service.feed_provider = feed_provider
+                upstox_service.feed_worker = feed_provider
+                feed_worker_task = asyncio.create_task(feed_provider.run())
+                logger.info("Single-owner Synthetic Sample Feed provider enabled for multi-user academic demo")
+            elif settings.UPSTOX_LIVE_FEED_ENABLED:
                 if not settings.UPSTOX_ACCESS_TOKEN:
                     logger.error("Upstox live feed is enabled without UPSTOX_ACCESS_TOKEN")
                 else:
-                    configured_keys = [
-                        key.strip() for key in settings.UPSTOX_MARKET_DATA_INSTRUMENT_KEYS.split(",") if key.strip()
-                    ]
-                    if not configured_keys:
-                        configured_keys = [
-                            "NSE_INDEX|Nifty 50",
-                            "NSE_INDEX|Nifty Bank",
-                            "NSE_EQ|INE002A01018",
-                            "NSE_EQ|INE467B01029",
-                            "NSE_EQ|INE009A01021",
-                            "NSE_EQ|INE040A01034",
-                        ]
                     store = upstox_service.get_instrument_store()
                     keys, symbols, aliases, exchanges = _resolve_feed_keys(configured_keys, [], store)
                     feed_worker = UpstoxFeedWorker(
@@ -189,51 +289,28 @@ async def lifespan(app: FastAPI):
                         keys,
                         market_bus,
                         mode=settings.UPSTOX_MARKET_DATA_MODE,
+                        token_type=settings.UPSTOX_TOKEN_TYPE,
                     )
                     feed_worker.instrument_symbols = symbols
                     feed_worker.instrument_aliases = aliases
                     feed_worker.instrument_exchanges = exchanges
-
-                    async def process_live_paper_tick(event):
-                        upstox_service.record_live_tick(event)
-                        symbol = event.get("symbol")
-                        inst_key = event.get("instrument_key")
-                        price = event.get("last_price")
-                        if not symbol or not isinstance(price, (int, float)) or price <= 0:
-                            return
-                        bids = event.get("bid") or []
-                        asks = event.get("ask") or []
-                        best_bid = float(bids[0]["price"]) if bids and bids[0].get("price") else None
-                        best_ask = float(asks[0]["price"]) if asks and asks[0].get("price") else None
-
-                        def apply_tick():
-                            db = SessionLocal()
-                            try:
-                                PaperTradingEngine.process_market_tick(
-                                    db,
-                                    symbol=str(symbol),
-                                    current_market_price=float(price),
-                                    source="UPSTOX_MARKET_FEED_V3_PAPER_SIM",
-                                    timestamp=event.get("market_timestamp"),
-                                    instrument_key=str(inst_key) if inst_key else None,
-                                    bid_price=best_bid,
-                                    ask_price=best_ask,
-                                )
-                            finally:
-                                db.close()
-
-                        await asyncio.to_thread(apply_tick)
-
-                    feed_worker.on_tick = process_live_paper_tick
+                    feed_provider = UpstoxFeedProvider(feed_worker)
+                    feed_provider.set_on_tick(process_live_paper_tick)
                     upstox_service.feed_worker = feed_worker
-                    feed_worker_task = asyncio.create_task(feed_worker.run())
-                    logger.info("Single-owner Upstox V3 feed worker enabled; upstream order APIs are never used")
+                    upstox_service.feed_provider = feed_provider
+                    feed_worker_task = asyncio.create_task(feed_provider.run())
+                    logger.info(
+                        "Single-owner Upstox V3 feed worker enabled (distribution_authorized=%s); upstream order APIs are never used",
+                        settings.MARKET_DATA_DISTRIBUTION_AUTHORIZED,
+                    )
         except Exception:
             logger.exception("Live market-data fanout could not start")
     logger.info("AlgoSphere backend service started successfully.")
     yield
     # Shutdown
     upstox_service.feed_worker = None
+    upstox_service.feed_provider = None
+    upstox_service.market_bus = None
     await replay_manager.stop_all()
     if market_bus_task:
         market_bus_task.cancel()
@@ -241,7 +318,15 @@ async def lifespan(app: FastAPI):
             await market_bus_task
         except asyncio.CancelledError:
             pass
-    if feed_worker:
+    if control_bus_task:
+        control_bus_task.cancel()
+        try:
+            await control_bus_task
+        except asyncio.CancelledError:
+            pass
+    if feed_provider:
+        await feed_provider.stop()
+    elif feed_worker:
         await feed_worker.stop()
     if feed_worker_task:
         feed_worker_task.cancel()
@@ -321,9 +406,11 @@ async def websocket_market_endpoint(
         if settings.USE_COGNITO:
             payload = verify_cognito_token(auth_token)
             user_id = payload.get("sub") or payload.get("cognito:username")
+            user_email = payload.get("email")
         else:
             payload = decode_access_token(auth_token)
             user_id = payload.get("sub")
+            user_email = payload.get("email")
 
         if not user_id:
             logger.warning("Rejecting WebSocket connection: invalid sub claim")
@@ -334,7 +421,7 @@ async def websocket_market_endpoint(
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    await ws_manager.connect(websocket, user_id=str(user_id))
+    await ws_manager.connect(websocket, user_id=str(user_id), user_email=str(user_email) if user_email else None)
     try:
         while True:
             data = await websocket.receive_json()

@@ -4,6 +4,7 @@ import re
 import hashlib
 from typing import Dict, List, Optional, Any, Tuple
 from backend.app.core.logging import logger
+from backend.app.market_data.historical_dataset.storage import DatasetStorage, is_s3_uri
 
 SHA256_HEX_REGEX = re.compile(r"^[a-fA-F0-9]{64}$")
 
@@ -30,9 +31,10 @@ def is_safe_relative_path(base_dir: str, rel_path: str) -> bool:
 
 
 class ManifestManager:
-    def __init__(self, root: str):
-        self.root = os.path.abspath(root)
-        self.manifest_path = os.path.join(self.root, "_manifest.json")
+    def __init__(self, root: str, storage: Optional[DatasetStorage] = None):
+        self.storage = storage or DatasetStorage(root)
+        self.root = self.storage.root
+        self.manifest_path = self.storage.join(self.root, "_manifest.json")
         self.data: Dict[str, Any] = {}
         self.partitions_by_key: Dict[tuple, Dict[str, Any]] = {}
         self.files_by_path: Dict[str, Dict[str, Any]] = {}
@@ -40,12 +42,11 @@ class ManifestManager:
         self._load()
 
     def _load(self):
-        if not os.path.exists(self.manifest_path):
+        if not self.storage.exists(self.manifest_path):
             self.load_error = f"Manifest not found at {self.manifest_path}"
             return
         try:
-            with open(self.manifest_path, "r", encoding="utf-8") as f:
-                self.data = json.load(f)
+            self.data = json.loads(self.storage.read_text(self.manifest_path))
 
             for p in self.data.get("partitions", []):
                 und = str(p.get("underlying", "")).strip().upper()
@@ -72,7 +73,7 @@ class ManifestManager:
         Returns (is_valid, list_of_errors).
         """
         errors: List[str] = []
-        if not os.path.exists(self.manifest_path):
+        if not self.storage.exists(self.manifest_path):
             return False, ["Manifest file '_manifest.json' does not exist in dataset root."]
         if self.load_error:
             return False, [self.load_error]
@@ -182,17 +183,29 @@ class ManifestManager:
         Rejects directory traversal attempts.
         """
         norm_rel = rel_path.replace("\\", "/").strip("/")
-        if not is_safe_relative_path(self.root, norm_rel):
+        if not is_s3_uri(self.root) and not is_safe_relative_path(self.root, norm_rel):
             return {
                 "status": "path_traversal",
                 "path": norm_rel,
                 "error": "Access denied: Path escapes dataset root directory"
             }
+        if is_s3_uri(self.root):
+            parts = norm_rel.split("/")
+            if not norm_rel or ".." in parts or norm_rel.startswith("/"):
+                return {
+                    "status": "path_traversal",
+                    "path": norm_rel,
+                    "error": "Access denied: Path escapes dataset root directory"
+                }
 
-        full_path = os.path.realpath(os.path.join(self.root, norm_rel.replace("/", os.sep)))
+        full_path = (
+            self.storage.join(self.root, norm_rel)
+            if self.storage.is_s3
+            else os.path.realpath(os.path.join(self.root, norm_rel.replace("/", os.sep)))
+        )
         rec = self.files_by_path.get(norm_rel)
 
-        if not os.path.exists(full_path):
+        if not self.storage.exists(full_path):
             return {
                 "status": "missing",
                 "path": norm_rel,
@@ -200,7 +213,7 @@ class ManifestManager:
                 "sha256_expected": rec.get("sha256") if rec else None
             }
 
-        actual_size = os.path.getsize(full_path)
+        actual_size = self.storage.file_size(full_path)
         if not rec:
             return {"status": "untracked", "path": norm_rel, "bytes_actual": actual_size}
 
@@ -213,11 +226,7 @@ class ManifestManager:
             }
 
         if check_checksum and "sha256" in rec:
-            h = hashlib.sha256()
-            with open(full_path, "rb") as f:
-                while chunk := f.read(buf_size):
-                    h.update(chunk)
-            actual_hash = h.hexdigest()
+            actual_hash = self.storage.stream_sha256(full_path, buf_size=buf_size)
 
             if actual_hash != rec["sha256"]:
                 return {

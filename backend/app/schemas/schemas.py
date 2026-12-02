@@ -42,6 +42,7 @@ class UserResponse(BaseModel):
     email: str
     full_name: str
     is_active: bool
+    is_superuser: bool = False
     created_at: datetime
     default_timeframe: str = "5m"
     theme: str = "dark"
@@ -395,10 +396,12 @@ class UserChartStateResponse(BaseModel):
 
 # ----------------- Replay Control Schemas -----------------
 class ReplayControlRequest(BaseModel):
-    action: str = Field(..., pattern="^(start|pause|resume|stop|set_speed|status)$")
+    action: str = Field(..., pattern="^(start|pause|resume|stop|set_speed|seek|status)$")
     session_id: Optional[str] = None
     symbol: Optional[str] = None
-    speed: Optional[float] = 1.0  # 1x, 2x, 5x, 10x
+    speed: Optional[float] = 1.0  # 1x..500x
     timeframe: Optional[str] = "1m"
     start_date: Optional[str] = None
+    end_date: Optional[str] = None
     start_at: Optional[str] = None
+    seek_to: Optional[str] = None

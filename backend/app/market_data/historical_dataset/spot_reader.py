@@ -28,13 +28,15 @@ class HistoricalSpotReader:
     ):
         if isinstance(root, DatasetDiscovery):
             self.discovery = root
+            self.storage = root.storage
             self.root = self.discovery.root
         else:
-            self.root = os.path.abspath(root)
-            self.discovery = discovery or DatasetDiscovery(self.root)
+            self.discovery = discovery or DatasetDiscovery(root)
+            self.storage = self.discovery.storage
+            self.root = self.discovery.root
 
         self.underlying = underlying.upper()
-        self.spot_path = os.path.join(self.root, "spot", f"underlying={self.underlying}", "spot_1min.parquet")
+        self.spot_path = self.storage.join(self.root, "spot", f"underlying={self.underlying}", "spot_1min.parquet")
 
     def get_latest_timestamp(self) -> Optional[datetime]:
         """Returns the latest timestamp present in the spot dataset using Parquet metadata without full table scan."""
@@ -42,7 +44,7 @@ class HistoricalSpotReader:
         if not files:
             return None
         try:
-            pf = pq.ParquetFile(files[-1])
+            pf = self.storage.open_parquet(files[-1])
             if pf.num_row_groups == 0:
                 return None
             rg = pf.metadata.row_group(pf.num_row_groups - 1)
@@ -73,14 +75,14 @@ class HistoricalSpotReader:
         files = []
         for r in matching_roots:
             p = r.get_spot_path(self.underlying)
-            if os.path.exists(p):
-                rp = os.path.realpath(p)
+            if r.storage.exists(p):
+                rp = p if r.storage.is_s3 else os.path.realpath(p)
                 if rp not in seen_realpaths:
                     seen_realpaths.add(rp)
                     files.append(p)
 
         # Fallback to direct path
-        if not files and os.path.exists(self.spot_path):
+        if not files and self.storage.exists(self.spot_path):
             files.append(self.spot_path)
         return files
 
@@ -106,7 +108,7 @@ class HistoricalSpotReader:
         if not files:
             return pl.DataFrame()
 
-        lf = pl.scan_parquet(files).select(["ts", "spot"])
+        lf = self.storage.scan_parquet(files).select(["ts", "spot"])
 
         if single_date is not None:
             lf = lf.filter(pl.col("ts").dt.date() == single_date)
@@ -204,7 +206,7 @@ class HistoricalSpotReader:
 
         # Iterate file by file in chronological order
         for f in files:
-            pf = pq.ParquetFile(f)
+            pf = self.storage.open_parquet(f)
 
             # Check if this file was already completely covered by earlier files (identical replica across roots)
             if last_seen_ts is not None and pf.num_row_groups > 0:
@@ -265,24 +267,20 @@ class HistoricalSpotReader:
                     except Exception:
                         pass
 
-                ts_col = tbl.column("ts")
-                spot_col = tbl.column("spot")
+                ts_list = tbl.column("ts").to_pylist()
+                spot_list = tbl.column("spot").to_pylist()
 
-                for i in range(tbl.num_rows):
-                    raw_ts = ts_col[i].as_py()
-                    if raw_ts is None:
+                for raw_ts, raw_price in zip(ts_list, spot_list):
+                    if raw_ts is None or raw_price is None:
                         continue
 
-                    # Date filter pushdown
+                    # Date filter pushdown fallback if Arrow filter fell back
                     row_date = raw_ts.date() if hasattr(raw_ts, "date") else None
                     if s_d and row_date and row_date < s_d:
                         continue
                     if e_d and row_date and row_date > e_d:
                         continue
 
-                    raw_price = spot_col[i].as_py()
-                    if raw_price is None:
-                        continue
                     price = round(float(raw_price), 2)
 
                     ts_key = raw_ts.isoformat() if hasattr(raw_ts, "isoformat") else str(raw_ts)
@@ -367,64 +365,90 @@ class HistoricalSpotReader:
             if tf in ("1w", "1mo", "1y"):
                 interval_min = 1440
 
-            # Session-anchored per-date resampling
-            rows = []
-            for row in df.iter_rows(named=True):
-                ts = row["ts"]
-                dt = ts if isinstance(ts, datetime) else datetime.fromisoformat(str(ts))
-                p = float(row["spot"])
-                rows.append((dt, p))
-
-            grouped: Dict[str, List[Tuple[datetime, float]]] = {}
-            for dt, p in rows:
-                date_str = dt.strftime("%Y-%m-%d")
-                if tf in ("1w", "1mo", "1y"):
-                    start = dt - timedelta(days=dt.weekday()) if tf == "1w" else (dt.replace(day=1) if tf == "1mo" else dt.replace(month=1, day=1))
-                    bucket_key = start.strftime("%Y-%m-%d")
-                elif interval_min >= 1440:
-                    bucket_key = date_str
-                else:
-                    mod = dt.hour * 60 + dt.minute
-                    if mod >= SESSION_OPEN_MINUTES:
-                        b_idx = (mod - SESSION_OPEN_MINUTES) // interval_min
-                        b_start = SESSION_OPEN_MINUTES + (b_idx * interval_min)
-                    else:
-                        b_idx = mod // interval_min
-                        b_start = b_idx * interval_min
-                    hh, mm = divmod(b_start, 60)
-                    bucket_key = f"{date_str} {hh:02d}:{mm:02d}:00"
-
-                if bucket_key not in grouped:
-                    grouped[bucket_key] = []
-                grouped[bucket_key].append((dt, p))
-
-            candles: List[Candle] = []
-            for bucket_key in sorted(grouped.keys()):
-                pts = grouped[bucket_key]
-                prices = [p for _, p in pts]
-                # Canonical session-anchored bucket boundary timestamp
-                if interval_min >= 1440 or tf in ("1w", "1mo", "1y"):
-                    ts_formatted = f"{bucket_key}T09:15:00"
-                else:
-                    ts_formatted = bucket_key.replace(" ", "T")
-                c = Candle(
-                    timestamp=ts_formatted,
-                    open=round(prices[0], 2),
-                    high=round(max(prices), 2),
-                    low=round(min(prices), 2),
-                    close=round(prices[-1], 2),
-                    volume=0.0,
-                    open_interest=None,
-                    is_derived=True
+            if tf in ("1w", "1mo", "1y"):
+                # Vectorized week/month/year anchor resampling in Polars
+                trunc_unit = "1w" if tf == "1w" else ("1mo" if tf == "1mo" else "1y")
+                res_df = (
+                    df.with_columns(
+                        pl.col("ts").dt.date().dt.truncate(trunc_unit).alias("bucket_date")
+                    )
+                    .group_by("bucket_date", maintain_order=True)
+                    .agg([
+                        pl.col("spot").first().round(2).alias("open"),
+                        pl.col("spot").max().round(2).alias("high"),
+                        pl.col("spot").min().round(2).alias("low"),
+                        pl.col("spot").last().round(2).alias("close"),
+                    ])
+                    .sort("bucket_date")
+                    .with_columns(
+                        (pl.col("bucket_date").cast(pl.String) + "T09:15:00").alias("ts_str")
+                    )
                 )
-                candles.append(c)
+            elif interval_min >= 1440:
+                res_df = (
+                    df.with_columns(pl.col("ts").dt.date().alias("bucket_date"))
+                    .group_by("bucket_date", maintain_order=True)
+                    .agg([
+                        pl.col("spot").first().round(2).alias("open"),
+                        pl.col("spot").max().round(2).alias("high"),
+                        pl.col("spot").min().round(2).alias("low"),
+                        pl.col("spot").last().round(2).alias("close"),
+                    ])
+                    .sort("bucket_date")
+                    .with_columns(
+                        (pl.col("bucket_date").cast(pl.String) + "T09:15:00").alias("ts_str")
+                    )
+                )
+            else:
+                # Vectorized NSE 09:15 IST session-anchored bucket aggregation in Polars
+                mod_expr = pl.col("ts").dt.hour().cast(pl.Int32) * 60 + pl.col("ts").dt.minute().cast(pl.Int32)
+                b_start_expr = (
+                    pl.when(mod_expr >= SESSION_OPEN_MINUTES)
+                    .then(SESSION_OPEN_MINUTES + ((mod_expr - SESSION_OPEN_MINUTES) // interval_min) * interval_min)
+                    .otherwise((mod_expr // interval_min) * interval_min)
+                )
+                res_df = (
+                    df.with_columns([
+                        pl.col("ts").dt.date().alias("bucket_date"),
+                        b_start_expr.alias("b_start"),
+                    ])
+                    .group_by(["bucket_date", "b_start"], maintain_order=True)
+                    .agg([
+                        pl.col("spot").first().round(2).alias("open"),
+                        pl.col("spot").max().round(2).alias("high"),
+                        pl.col("spot").min().round(2).alias("low"),
+                        pl.col("spot").last().round(2).alias("close"),
+                    ])
+                    .sort(["bucket_date", "b_start"])
+                )
 
             if offset > 0 and limit:
-                return candles[offset:offset + limit]
+                res_df = res_df.slice(offset, limit)
             elif limit and limit > 0:
-                return candles[:limit]
+                res_df = res_df.head(limit)
             elif offset > 0:
-                return candles[offset:]
+                res_df = res_df.slice(offset)
+
+            candles: List[Candle] = []
+            has_ts_str = "ts_str" in res_df.columns
+            for row in res_df.iter_rows(named=True):
+                if has_ts_str:
+                    ts_formatted = row["ts_str"]
+                else:
+                    hh, mm = divmod(int(row["b_start"]), 60)
+                    ts_formatted = f"{row['bucket_date'].isoformat()}T{hh:02d}:{mm:02d}:00"
+                candles.append(
+                    Candle(
+                        timestamp=ts_formatted,
+                        open=float(row["open"]),
+                        high=float(row["high"]),
+                        low=float(row["low"]),
+                        close=float(row["close"]),
+                        volume=0.0,
+                        open_interest=None,
+                        is_derived=True,
+                    )
+                )
             return candles
 
         if offset > 0:

@@ -10,10 +10,12 @@ import asyncio
 from collections import deque
 import json
 import uuid
-from typing import Any, AsyncIterator, Optional, Set
+from typing import Any, AsyncIterator, Iterable, List, Optional, Set
 
 CHANNEL = "algosphere:market:updates"
 STREAM = "algosphere:market:stream"
+CONTROL_CHANNEL = "algosphere:market:control"
+SUBSCRIPTIONS_KEY = "algosphere:market:subscriptions"
 
 
 class InProcessMarketDataBus:
@@ -23,6 +25,8 @@ class InProcessMarketDataBus:
         self.stream_maxlen = stream_maxlen
         self._recent: deque[dict[str, Any]] = deque(maxlen=stream_maxlen)
         self._subscribers: Set[asyncio.Queue[Optional[dict[str, Any]]]] = set()
+        self._control_subscribers: Set[asyncio.Queue[Optional[dict[str, Any]]]] = set()
+        self._shared_subscriptions: Set[str] = set()
         self.client = None
 
     async def publish(self, event: dict[str, Any]) -> str:
@@ -40,6 +44,36 @@ class InProcessMarketDataBus:
                 pass
         return msg_id
 
+    async def publish_control(self, command: dict[str, Any]) -> None:
+        for queue in list(self._control_subscribers):
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                queue.put_nowait(command)
+            except asyncio.QueueFull:
+                pass
+
+    async def listen_control(self) -> AsyncIterator[dict[str, Any]]:
+        queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue(maxsize=256)
+        self._control_subscribers.add(queue)
+        try:
+            while True:
+                cmd = await queue.get()
+                if cmd is None:
+                    break
+                yield cmd
+        finally:
+            self._control_subscribers.discard(queue)
+
+    async def set_subscriptions(self, keys: Iterable[str]) -> None:
+        self._shared_subscriptions = {k.strip() for k in keys if k and k.strip()}
+
+    async def get_subscriptions(self) -> List[str]:
+        return sorted(self._shared_subscriptions)
+
     async def listen(self) -> AsyncIterator[dict[str, Any]]:
         queue: asyncio.Queue[Optional[dict[str, Any]]] = asyncio.Queue(maxsize=2048)
         self._subscribers.add(queue)
@@ -52,13 +86,53 @@ class InProcessMarketDataBus:
         finally:
             self._subscribers.discard(queue)
 
+    async def publish_control(self, command: dict[str, Any]) -> None:
+        """Broadcast non-secret control signals (e.g. SYNC_SUBSCRIPTIONS, RELOAD_CREDENTIALS)."""
+        payload = json.dumps(command, separators=(",", ":"), allow_nan=False)
+        await self.client.publish(CONTROL_CHANNEL, payload)
+
+    async def listen_control(self) -> AsyncIterator[dict[str, Any]]:
+        pubsub = self.client.pubsub()
+        await pubsub.subscribe(CONTROL_CHANNEL)
+        try:
+            async for item in pubsub.listen():
+                if item.get("type") != "message":
+                    continue
+                try:
+                    cmd = json.loads(item["data"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if isinstance(cmd, dict):
+                    yield cmd
+        finally:
+            await pubsub.unsubscribe(CONTROL_CHANNEL)
+            await pubsub.aclose()
+
+    async def set_subscriptions(self, keys: Iterable[str]) -> None:
+        clean = [k.strip() for k in keys if k and k.strip()]
+        pipe = self.client.pipeline()
+        pipe.delete(SUBSCRIPTIONS_KEY)
+        if clean:
+            pipe.sadd(SUBSCRIPTIONS_KEY, *clean)
+        await pipe.execute()
+
+    async def get_subscriptions(self) -> List[str]:
+        members = await self.client.smembers(SUBSCRIPTIONS_KEY)
+        return sorted(str(m) for m in (members or []))
+
     async def close(self) -> None:
         for queue in list(self._subscribers):
             try:
                 queue.put_nowait(None)
             except asyncio.QueueFull:
                 pass
+        for queue in list(self._control_subscribers):
+            try:
+                queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
         self._subscribers.clear()
+        self._control_subscribers.clear()
 
 
 class InProcessLeaderLease:
@@ -117,6 +191,40 @@ class RedisMarketDataBus:
         finally:
             await pubsub.unsubscribe(CHANNEL)
             await pubsub.aclose()
+
+    async def publish_control(self, command: dict[str, Any]) -> None:
+        """Broadcast non-secret control signals (e.g. SYNC_SUBSCRIPTIONS, RELOAD_CREDENTIALS)."""
+        payload = json.dumps(command, separators=(",", ":"), allow_nan=False)
+        await self.client.publish(CONTROL_CHANNEL, payload)
+
+    async def listen_control(self) -> AsyncIterator[dict[str, Any]]:
+        pubsub = self.client.pubsub()
+        await pubsub.subscribe(CONTROL_CHANNEL)
+        try:
+            async for item in pubsub.listen():
+                if item.get("type") != "message":
+                    continue
+                try:
+                    cmd = json.loads(item["data"])
+                except (TypeError, ValueError, KeyError):
+                    continue
+                if isinstance(cmd, dict):
+                    yield cmd
+        finally:
+            await pubsub.unsubscribe(CONTROL_CHANNEL)
+            await pubsub.aclose()
+
+    async def set_subscriptions(self, keys: Iterable[str]) -> None:
+        clean = [k.strip() for k in keys if k and k.strip()]
+        pipe = self.client.pipeline()
+        pipe.delete(SUBSCRIPTIONS_KEY)
+        if clean:
+            pipe.sadd(SUBSCRIPTIONS_KEY, *clean)
+        await pipe.execute()
+
+    async def get_subscriptions(self) -> List[str]:
+        members = await self.client.smembers(SUBSCRIPTIONS_KEY)
+        return sorted(str(m) for m in (members or []))
 
     async def close(self) -> None:
         await self.client.aclose()

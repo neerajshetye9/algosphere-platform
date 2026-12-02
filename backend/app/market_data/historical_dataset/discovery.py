@@ -4,6 +4,7 @@ from typing import Dict, List, Tuple, Optional, Any, Set
 from datetime import date
 from backend.app.market_data.historical_dataset.manifest import ManifestManager
 from backend.app.market_data.historical_dataset.schemas import DatasetSummary, ChildRootSummary
+from backend.app.market_data.historical_dataset.storage import DatasetStorage
 from backend.app.core.logging import logger
 
 class DatasetConflictError(ValueError):
@@ -12,23 +13,20 @@ class DatasetConflictError(ValueError):
 
 
 class DatasetRoot:
-    def __init__(self, root_path: str, name: Optional[str] = None):
-        self.root_path = os.path.abspath(root_path)
-        self.name = name or os.path.basename(self.root_path)
-        self.manifest = ManifestManager(self.root_path)
+    def __init__(self, root_path: str, name: Optional[str] = None, storage: Optional[DatasetStorage] = None):
+        self.storage = storage or DatasetStorage(root_path)
+        self.root_path = self.storage.root
+        self.name = name or self.storage.basename(self.root_path)
+        self.manifest = ManifestManager(self.root_path, storage=self.storage)
         self._partitions_cache: Dict[str, List[Tuple[int, int]]] = {}
 
     def discover_underlyings(self) -> List[str]:
         found = set()
-        for p in glob.glob(os.path.join(self.root_path, "options", "underlying=*")):
-            if os.path.isdir(p):
-                found.add(os.path.basename(p).split("=", 1)[-1].upper())
-        for p in glob.glob(os.path.join(self.root_path, "spot", "underlying=*")):
-            if os.path.isdir(p):
-                found.add(os.path.basename(p).split("=", 1)[-1].upper())
-        for p in glob.glob(os.path.join(self.root_path, "futures", "underlying=*")):
-            if os.path.isdir(p):
-                found.add(os.path.basename(p).split("=", 1)[-1].upper())
+        for category in ("options", "spot", "futures"):
+            cat_dir = self.storage.join(self.root_path, category)
+            for dname in self.storage.list_subdirs(cat_dir):
+                if dname.startswith("underlying="):
+                    found.add(dname.split("=", 1)[-1].upper())
         return sorted(found)
 
     def discover_partitions(self, underlying: str) -> List[Tuple[int, int]]:
@@ -36,9 +34,9 @@ class DatasetRoot:
         if u in self._partitions_cache:
             return self._partitions_cache[u]
 
-        pattern = os.path.join(self.root_path, "options", f"underlying={u}", "year=*", "month=*", "part.parquet")
+        pattern = self.storage.join(self.root_path, "options", f"underlying={u}", "year=*", "month=*", "part.parquet")
         partitions = []
-        for p in glob.glob(pattern):
+        for p in self.storage.glob_pattern(pattern):
             norm = p.replace("\\", "/")
             try:
                 year_part = norm.split("year=")[1].split("/")[0]
@@ -55,60 +53,59 @@ class DatasetRoot:
 
     def has_spot(self, underlying: str) -> bool:
         u = underlying.upper()
-        return os.path.exists(os.path.join(self.root_path, "spot", f"underlying={u}", "spot_1min.parquet"))
+        return self.storage.exists(self.storage.join(self.root_path, "spot", f"underlying={u}", "spot_1min.parquet"))
 
     def has_futures(self, underlying: str) -> bool:
         u = underlying.upper()
-        return len(glob.glob(os.path.join(self.root_path, "futures", f"underlying={u}", "futures_1min_*.parquet"))) > 0
+        return len(self.storage.glob_pattern(self.storage.join(self.root_path, "futures", f"underlying={u}", "futures_1min_*.parquet"))) > 0
 
     def has_options(self, underlying: str) -> bool:
         return len(self.discover_partitions(underlying)) > 0
 
     def get_spot_path(self, underlying: str) -> str:
         u = underlying.upper()
-        return os.path.join(self.root_path, "spot", f"underlying={u}", "spot_1min.parquet")
+        return self.storage.join(self.root_path, "spot", f"underlying={u}", "spot_1min.parquet")
 
     def get_futures_glob(self, underlying: str) -> str:
         u = underlying.upper()
-        return os.path.join(self.root_path, "futures", f"underlying={u}", "futures_1min_*.parquet")
+        return self.storage.join(self.root_path, "futures", f"underlying={u}", "futures_1min_*.parquet")
 
     def get_options_glob(self, underlying: str) -> str:
         u = underlying.upper()
-        return os.path.join(self.root_path, "options", f"underlying={u}", "year=*", "month=*", "part.parquet")
+        return self.storage.join(self.root_path, "options", f"underlying={u}", "year=*", "month=*", "part.parquet")
 
 
 class DatasetDiscovery:
-    def __init__(self, root: str):
-        self.root = os.path.abspath(root)
+    def __init__(self, root: str, storage: Optional[DatasetStorage] = None):
+        self.storage = storage or DatasetStorage(root)
+        self.root = self.storage.root
         self.discovered_roots: List[DatasetRoot] = []
         self._summary_cache: Dict[str, DatasetSummary] = {}
         self._discover_roots()
 
     @staticmethod
-    def is_valid_dataset_root(path: str) -> bool:
+    def is_valid_dataset_root(path: str, storage: Optional[DatasetStorage] = None) -> bool:
         """
         A directory is a valid dataset root if it has a valid _manifest.json,
         or contains actual Parquet data files under options, spot, or futures.
         An empty category directory alone is NOT treated as a valid dataset root.
         """
-        if not os.path.isdir(path):
+        st = storage or DatasetStorage(path)
+        if not st.is_dir(st.root):
             return False
-        if os.path.exists(os.path.join(path, "_manifest.json")):
+        if st.exists(st.join(st.root, "_manifest.json")):
             return True
 
-        # Check options for actual parquet partition files
-        opt_pattern = os.path.join(path, "options", "underlying=*", "year=*", "month=*", "part.parquet")
-        if len(glob.glob(opt_pattern)) > 0:
+        opt_pattern = st.join(st.root, "options", "underlying=*", "year=*", "month=*", "part.parquet")
+        if len(st.glob_pattern(opt_pattern)) > 0:
             return True
 
-        # Check spot for actual spot_1min.parquet
-        spot_pattern = os.path.join(path, "spot", "underlying=*", "spot_1min.parquet")
-        if len(glob.glob(spot_pattern)) > 0:
+        spot_pattern = st.join(st.root, "spot", "underlying=*", "spot_1min.parquet")
+        if len(st.glob_pattern(spot_pattern)) > 0:
             return True
 
-        # Check futures for actual futures_1min_*.parquet
-        fut_pattern = os.path.join(path, "futures", "underlying=*", "futures_1min_*.parquet")
-        if len(glob.glob(fut_pattern)) > 0:
+        fut_pattern = st.join(st.root, "futures", "underlying=*", "futures_1min_*.parquet")
+        if len(st.glob_pattern(fut_pattern)) > 0:
             return True
 
         return False
@@ -119,43 +116,38 @@ class DatasetDiscovery:
         1. Single root layout: self.root itself contains options/futures/spot parquet data or manifest.
         2. Parent directory layout: self.root contains subdirectories which are valid dataset roots.
         """
-        if not os.path.isdir(self.root):
+        if not self.storage.is_dir(self.root):
             return
 
-        # Check subdirectories first
         found_sub_roots: List[DatasetRoot] = []
         try:
-            subdirs = sorted(os.listdir(self.root))
+            subdirs = self.storage.list_subdirs(self.root)
             for name in subdirs:
-                sub_path = os.path.join(self.root, name)
-                if os.path.isdir(sub_path) and not name.startswith((".", "__")):
-                    if self.is_valid_dataset_root(sub_path):
-                        found_sub_roots.append(DatasetRoot(sub_path, name=name))
+                if name.startswith((".", "__")) or name in ("options", "spot", "futures"):
+                    continue
+                sub_path = self.storage.join(self.root, name)
+                sub_storage = DatasetStorage(sub_path, filesystem=self.storage.arrow_fs if self.storage.is_s3 else None)
+                if self.is_valid_dataset_root(sub_path, storage=sub_storage):
+                    found_sub_roots.append(DatasetRoot(sub_path, name=name, storage=sub_storage))
         except Exception as e:
             logger.warning(f"Error inspecting subdirectories in {self.root}: {e}")
 
-        # Check self.root itself for direct data
-        root_has_direct_data = False
-        opt_p = os.path.join(self.root, "options", "underlying=*", "year=*", "month=*", "part.parquet")
-        spot_p = os.path.join(self.root, "spot", "underlying=*", "spot_1min.parquet")
-        fut_p = os.path.join(self.root, "futures", "underlying=*", "futures_1min_*.parquet")
-        if (
-            len(glob.glob(opt_p)) > 0
-            or len(glob.glob(spot_p)) > 0
-            or len(glob.glob(fut_p)) > 0
-            or os.path.exists(os.path.join(self.root, "_manifest.json"))
-        ):
-            root_has_direct_data = True
+        opt_p = self.storage.join(self.root, "options", "underlying=*", "year=*", "month=*", "part.parquet")
+        spot_p = self.storage.join(self.root, "spot", "underlying=*", "spot_1min.parquet")
+        fut_p = self.storage.join(self.root, "futures", "underlying=*", "futures_1min_*.parquet")
+        root_has_direct_data = (
+            len(self.storage.glob_pattern(opt_p)) > 0
+            or len(self.storage.glob_pattern(spot_p)) > 0
+            or len(self.storage.glob_pattern(fut_p)) > 0
+            or self.storage.exists(self.storage.join(self.root, "_manifest.json"))
+        )
 
         if found_sub_roots and not root_has_direct_data:
-            # Pure parent-directory layout containing child roots
             self.discovered_roots = found_sub_roots
         elif found_sub_roots and root_has_direct_data:
-            # Hybrid: parent root itself and subdirectories both qualify
-            self.discovered_roots = [DatasetRoot(self.root, name=os.path.basename(self.root))] + found_sub_roots
+            self.discovered_roots = [DatasetRoot(self.root, name=self.storage.basename(self.root), storage=self.storage)] + found_sub_roots
         elif root_has_direct_data:
-            # Legacy single-root layout
-            self.discovered_roots = [DatasetRoot(self.root, name=os.path.basename(self.root))]
+            self.discovered_roots = [DatasetRoot(self.root, name=self.storage.basename(self.root), storage=self.storage)]
         else:
             self.discovered_roots = []
 
@@ -320,7 +312,7 @@ class DatasetDiscovery:
         has_options = len(parts_here) > 0
         has_spot = any(r.has_spot(u) for r in roots)
         has_futures = any(r.has_futures(u) for r in roots)
-        fut_files_count = sum(len(glob.glob(r.get_futures_glob(u))) for r in roots)
+        fut_files_count = sum(len(r.storage.glob_pattern(r.get_futures_glob(u))) for r in roots)
 
         child_summaries: List[ChildRootSummary] = []
         all_recs = []

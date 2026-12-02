@@ -25,18 +25,20 @@ class HistoricalFuturesReader:
     ):
         if isinstance(root, DatasetDiscovery):
             self.discovery = root
+            self.storage = root.storage
             self.root = self.discovery.root
         else:
-            self.root = os.path.abspath(root)
-            self.discovery = discovery or DatasetDiscovery(self.root)
+            self.discovery = discovery or DatasetDiscovery(root)
+            self.storage = self.discovery.storage
+            self.root = self.discovery.root
 
         self.underlying = underlying.upper()
-        self.fut_dir = os.path.join(self.root, "futures", f"underlying={self.underlying}")
-        self.fut_glob = os.path.join(self.fut_dir, "futures_1min_*.parquet")
+        self.fut_dir = self.storage.join(self.root, "futures", f"underlying={self.underlying}")
+        self.fut_glob = self.storage.join(self.fut_dir, "futures_1min_*.parquet")
 
     def _get_futures_files(self) -> List[str]:
         """
-        Resolves existing futures parquet files across discovered roots using resolved real paths.
+        Resolves existing futures parquet files across discovered roots.
         Distinct files sharing a basename are NOT discarded.
         Identical replica files across roots are deduplicated.
         Files are ordered chronologically across roots.
@@ -50,15 +52,15 @@ class HistoricalFuturesReader:
         matching_roots = sorted(self.discovery.get_roots_for_underlying(self.underlying), key=root_sort_key)
         for r in matching_roots:
             pattern = r.get_futures_glob(self.underlying)
-            for f in sorted(glob.glob(pattern)):
-                rp = os.path.realpath(f)
+            for f in sorted(r.storage.glob_pattern(pattern)):
+                rp = f if r.storage.is_s3 else os.path.realpath(f)
                 if rp in seen_realpaths:
                     continue
                 seen_realpaths.add(rp)
 
                 try:
-                    st = os.stat(f)
-                    pf = pq.ParquetFile(f)
+                    fsize = r.storage.file_size(f)
+                    pf = r.storage.open_parquet(f)
                     min_ts = None
                     max_ts = None
                     if pf.num_row_groups > 0:
@@ -74,7 +76,7 @@ class HistoricalFuturesReader:
                             if col.path_in_schema == "ts" and col.statistics and col.statistics.has_min_max:
                                 max_ts = str(col.statistics.max)
                                 break
-                    fingerprint = (st.st_size, pf.metadata.num_rows if pf.metadata else None, min_ts, max_ts)
+                    fingerprint = (fsize, pf.metadata.num_rows if pf.metadata else None, min_ts, max_ts)
                     if fingerprint in seen_fingerprints:
                         continue
                     seen_fingerprints.add(fingerprint)
@@ -85,8 +87,8 @@ class HistoricalFuturesReader:
 
         # Fallback to direct directory glob
         if not files:
-            for f in sorted(glob.glob(self.fut_glob)):
-                rp = os.path.realpath(f)
+            for f in sorted(self.storage.glob_pattern(self.fut_glob)):
+                rp = f if self.storage.is_s3 else os.path.realpath(f)
                 if rp not in seen_realpaths:
                     seen_realpaths.add(rp)
                     files.append(f)
@@ -100,7 +102,7 @@ class HistoricalFuturesReader:
         files = self._get_futures_files()
         if not files:
             return []
-        lf = pl.scan_parquet(files)
+        lf = self.storage.scan_parquet(files)
         expiries = (
             lf.select("expiry")
             .unique()
@@ -124,7 +126,7 @@ class HistoricalFuturesReader:
         if not files:
             return []
 
-        lf = pl.scan_parquet(files).select(FUTURES_COLUMNS)
+        lf = self.storage.scan_parquet(files).select(FUTURES_COLUMNS)
 
         if expiry is not None:
             lf = lf.filter(pl.col("expiry") == expiry)
@@ -226,8 +228,27 @@ class HistoricalFuturesReader:
         current_batch: List[FuturesBarItem] = []
 
         for f in files:
-            pf = pq.ParquetFile(f)
+            pf = self.storage.open_parquet(f)
             for rg_idx in range(pf.num_row_groups):
+                # Row-group statistics pruning for ts date window
+                if s_d or e_d:
+                    rg_meta = pf.metadata.row_group(rg_idx)
+                    skip_rg = False
+                    for c_idx in range(rg_meta.num_columns):
+                        col_meta = rg_meta.column(c_idx)
+                        if col_meta.path_in_schema == "ts" and col_meta.statistics and col_meta.statistics.has_min_max:
+                            rg_min = col_meta.statistics.min
+                            rg_max = col_meta.statistics.max
+                            rg_min_d = rg_min.date() if hasattr(rg_min, "date") else None
+                            rg_max_d = rg_max.date() if hasattr(rg_max, "date") else None
+                            if s_d and rg_max_d and rg_max_d < s_d:
+                                skip_rg = True
+                                break
+                            if e_d and rg_min_d and rg_min_d > e_d:
+                                skip_rg = True
+                                break
+                    if skip_rg:
+                        continue
                 tbl = pf.read_row_group(rg_idx, columns=FUTURES_COLUMNS)
                 ts_col = tbl.column("ts")
                 sym_col = tbl.column("symbol")
