@@ -33,6 +33,17 @@ class Settings(BaseSettings):
     USE_DYNAMODB_FOR_PORTFOLIO: bool = False
     SQS_MARKET_DATA_QUEUE_URL: str = ""
 
+    # Upstox is a market-data-only provider. Never use this token for orders.
+    UPSTOX_ACCESS_TOKEN: str = ""
+    UPSTOX_LIVE_FEED_ENABLED: bool = False
+    UPSTOX_MARKET_DATA_INSTRUMENT_KEYS: str = ""
+    UPSTOX_MARKET_DATA_MODE: str = "ltpc"
+    UPSTOX_MARKET_DATA_SYMBOL_MAP: str = ""
+    UPSTOX_HISTORICAL_CACHE_DIR: str = os.path.abspath("./backend_data/upstox_historical")
+    UPSTOX_INSTRUMENT_CACHE_DIR: str = os.path.abspath("./backend_data/instruments")
+    UPSTOX_INSTRUMENT_MASTER_URL: str = "https://assets.upstox.com/market-quote/instruments/exchange/complete.json.gz"
+    REDIS_URL: str = ""
+
     # Cognito
     COGNITO_USER_POOL_ID: str = ""
     COGNITO_APP_CLIENT_ID: str = ""

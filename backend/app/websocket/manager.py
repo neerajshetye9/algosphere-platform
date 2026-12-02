@@ -30,9 +30,17 @@ class ConnectionManager:
             subs.discard(websocket)
         logger.info(f"WebSocket client disconnected. Remaining: {len(self.active_connections)}")
 
+    @staticmethod
+    def _normalize_key(symbol_or_key: str) -> str:
+        clean = symbol_or_key.strip()
+        # Preserve canonical Upstox key casing (e.g. "NSE_INDEX|Nifty 50")
+        return clean if "|" in clean else clean.upper()
+
     def subscribe(self, websocket: WebSocket, symbols: List[str]):
         for s in symbols:
-            s_clean = s.upper()
+            s_clean = self._normalize_key(s)
+            if not s_clean:
+                continue
             if s_clean not in self.subscriptions:
                 self.subscriptions[s_clean] = set()
             self.subscriptions[s_clean].add(websocket)
@@ -40,9 +48,13 @@ class ConnectionManager:
 
     def unsubscribe(self, websocket: WebSocket, symbols: List[str]):
         for s in symbols:
-            s_clean = s.upper()
-            if s_clean in self.subscriptions:
-                self.subscriptions[s_clean].discard(websocket)
+            s_clean = self._normalize_key(s)
+            for cand in {s_clean, s.strip().upper()}:
+                if cand in self.subscriptions:
+                    self.subscriptions[cand].discard(websocket)
+
+    def get_active_symbols(self) -> List[str]:
+        return [sym for sym, subs in self.subscriptions.items() if subs]
 
     def subscribe_replay(self, websocket: WebSocket, session_id: str) -> Tuple[bool, str]:
         user_id = self.connection_users.get(websocket)
@@ -101,6 +113,24 @@ class ConnectionManager:
                 await ws.send_json(payload)
             except Exception as e:
                 logger.warning(f"Failed to send to client: {e}")
+                self.disconnect(ws)
+
+    async def broadcast_market_event(self, event: dict):
+        """Fan out only normalized live market events; replay stays session-scoped."""
+        if event.get("source") != "UPSTOX_MARKET_FEED_V3":
+            return
+        symbol = str(event.get("symbol") or event.get("trading_symbol") or "").strip().upper()
+        raw_key = str(event.get("instrument_key") or "").strip()
+        targets = set(self.subscriptions.get(symbol, set())) if symbol else set()
+        if raw_key:
+            targets.update(self.subscriptions.get(raw_key, set()))
+            targets.update(self.subscriptions.get(raw_key.upper(), set()))
+        payload = {"type": "MARKET_DATA_UPDATE", "data": event}
+        for ws in list(targets):
+            try:
+                await ws.send_json(payload)
+            except Exception as exc:
+                logger.warning(f"Failed to fan out live market event: {exc}")
                 self.disconnect(ws)
 
 ws_manager = ConnectionManager()

@@ -45,6 +45,7 @@ python-jose==3.5.0
 python-multipart==0.0.34
 PyYAML==6.0.4
 requests==2.34.2
+redis>=5.0,<7.0
 responses==0.26.3
 rsa==4.9.1
 s3transfer==0.19.3
@@ -53,6 +54,7 @@ SQLAlchemy==2.1.9
 starlette==1.10.0
 typing-inspection==0.4.5
 typing_extensions==4.16.0
+upstox-python-sdk==2.23.0
 urllib3==2.8.0
 uvicorn==0.55.0
 websockets==17.4
