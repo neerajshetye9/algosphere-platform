@@ -240,21 +240,27 @@ export default function StrategiesPage() {
               </div>
 
               <div>
-                <label className="block text-xs text-gray-400 mb-1">Instrument</label>
-                <select
+                <label className="block text-xs text-gray-400 mb-1">Instrument (Symbol or Upstox Key)</label>
+                <input
+                  type="text"
+                  list="upstox-strategy-symbols"
                   value={instrument}
                   onChange={(e) => setInstrument(e.target.value)}
-                  className="w-full bg-[#0B0E14] border border-[#2A3040] rounded-lg px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-blue-500"
-                >
-                  <option value="NIFTY50">NIFTY50 (NSE)</option>
-                  <option value="BANKNIFTY">BANKNIFTY (NSE)</option>
-                  <option value="RELIANCE">RELIANCE (NSE)</option>
-                  <option value="TCS">TCS (NSE)</option>
-                  <option value="INFY">INFY (NSE)</option>
-                  <option value="HDFCBANK">HDFCBANK (NSE)</option>
-                  <option value="AAPL">AAPL (NASDAQ)</option>
-                  <option value="TSLA">TSLA (NASDAQ)</option>
-                </select>
+                  placeholder="RELIANCE, TCS, NIFTY50, NSE_EQ|..."
+                  className="w-full bg-[#0B0E14] border border-[#2A3040] rounded-lg px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-blue-500 font-mono"
+                  required
+                />
+                <datalist id="upstox-strategy-symbols">
+                  <option value="NIFTY50" />
+                  <option value="BANKNIFTY" />
+                  <option value="RELIANCE" />
+                  <option value="TCS" />
+                  <option value="INFY" />
+                  <option value="HDFCBANK" />
+                  <option value="ICICIBANK" />
+                  <option value="SBIN" />
+                  <option value="TATAMOTORS" />
+                </datalist>
               </div>
 
               <div className="sm:col-span-2">

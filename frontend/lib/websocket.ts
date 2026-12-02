@@ -6,21 +6,32 @@ class MarketWebSocket {
   private handlers: Set<MessageHandler> = new Set();
   private reconnectInterval = 3000;
   private isConnecting = false;
+  private token: string | null = null;
+  private replaySessions = new Set<string>();
+  private marketSymbols = new Set<string>();
 
   constructor() {
     this.url = process.env.NEXT_PUBLIC_WS_URL || 'ws://127.0.0.1:8000/ws/market';
   }
 
-  public connect() {
+  public connect(token?: string | null) {
     if (typeof window === 'undefined' || this.ws || this.isConnecting) return;
+    if (token !== undefined) this.token = token;
     this.isConnecting = true;
 
     try {
-      this.ws = new WebSocket(this.url);
+      const resolvedBase = this.url.startsWith('/')
+        ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}${this.url}`
+        : this.url;
+      const url = new URL(resolvedBase);
+      if (this.token) url.searchParams.set('token', this.token);
+      this.ws = new WebSocket(url.toString());
 
       this.ws.onopen = () => {
         this.isConnecting = false;
         console.log('[AlgoSphere WS] Connected to market stream');
+        if (this.marketSymbols.size) this.sendMarketSubscription();
+        this.replaySessions.forEach((sessionId) => this.sendReplaySubscription(sessionId));
       };
 
       this.ws.onmessage = (event) => {
@@ -47,9 +58,51 @@ class MarketWebSocket {
     }
   }
 
+  private normalizeKey(symbol: string): string {
+    const clean = symbol.trim();
+    return clean.includes('|') ? clean : clean.toUpperCase();
+  }
+
   public subscribe(symbols: string[]) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ action: 'subscribe', symbols }));
+    symbols.forEach((symbol) => {
+      const k = this.normalizeKey(symbol);
+      if (k) this.marketSymbols.add(k);
+    });
+    this.sendMarketSubscription();
+  }
+
+  public unsubscribe(symbols: string[]) {
+    symbols.forEach((symbol) => {
+      const k = this.normalizeKey(symbol);
+      this.marketSymbols.delete(k);
+      this.marketSymbols.delete(symbol.trim().toUpperCase());
+    });
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ action: 'unsubscribe', symbols }));
+    }
+  }
+
+  private sendMarketSubscription() {
+    if (this.ws?.readyState === WebSocket.OPEN && this.marketSymbols.size) {
+      this.ws.send(JSON.stringify({ action: 'subscribe', symbols: Array.from(this.marketSymbols) }));
+    }
+  }
+
+  private sendReplaySubscription(sessionId: string) {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ action: 'subscribe_replay', session_id: sessionId }));
+    }
+  }
+
+  public subscribeReplay(sessionId: string) {
+    this.replaySessions.add(sessionId);
+    this.sendReplaySubscription(sessionId);
+  }
+
+  public unsubscribeReplay(sessionId: string) {
+    this.replaySessions.delete(sessionId);
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ action: 'unsubscribe_replay', session_id: sessionId }));
     }
   }
 

@@ -13,11 +13,12 @@ function BacktestContent() {
   const preselectedStrategyId = searchParams?.get('strategy_id') || '';
 
   const [strategies, setStrategies] = useState<any[]>([]);
+  const [instruments, setInstruments] = useState<any[]>([]);
   const [selectedStrategyId, setSelectedStrategyId] = useState(preselectedStrategyId);
   const [symbol, setSymbol] = useState('NIFTY50');
   const [timeframe, setTimeframe] = useState('5m');
-  const [startDate, setStartDate] = useState('2026-10-01');
-  const [endDate, setEndDate] = useState('2026-10-25');
+  const [startDate, setStartDate] = useState(() => new Date(Date.now() - 25 * 86400000).toISOString().slice(0, 10));
+  const [endDate, setEndDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [capital, setCapital] = useState(1000000);
   const [slippage, setSlippage] = useState(0.05);
   const [brokerage, setBrokerage] = useState(20.0);
@@ -27,6 +28,7 @@ function BacktestContent() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    api.getInstruments('', undefined, 100).then(setInstruments).catch(() => {});
     if (getAuthToken()) {
       api.getStrategies()
         .then((data) => {
@@ -79,7 +81,7 @@ function BacktestContent() {
           <span>Historical Strategy Backtesting</span>
         </h1>
         <p className="text-xs text-gray-400 mt-1">
-          Simulate performance against actual historical Parquet datasets with chronological next-bar execution and zero look-ahead bias.
+          Simulate performance against Upstox V3 historical & intraday candles across all NSE/BSE/MCX instruments with zero look-ahead bias.
         </p>
       </div>
 
@@ -112,21 +114,23 @@ function BacktestContent() {
 
           {/* Instrument */}
           <div>
-            <label className="block text-xs font-semibold text-gray-300 mb-1">Instrument</label>
-            <select
+            <label className="block text-xs font-semibold text-gray-300 mb-1">Instrument (Symbol or Key)</label>
+            <input
+              type="text"
+              list="upstox-backtest-symbols"
               value={symbol}
               onChange={(e) => setSymbol(e.target.value)}
+              placeholder="RELIANCE, NIFTY50, NSE_EQ|..."
               className="w-full bg-[#0B0E14] border border-[#2A3040] rounded-lg px-3 py-2 text-xs sm:text-sm text-white focus:outline-none focus:border-blue-500 font-mono"
-            >
-              <option value="NIFTY50">NIFTY50</option>
-              <option value="BANKNIFTY">BANKNIFTY</option>
-              <option value="RELIANCE">RELIANCE</option>
-              <option value="TCS">TCS</option>
-              <option value="INFY">INFY</option>
-              <option value="HDFCBANK">HDFCBANK</option>
-              <option value="AAPL">AAPL</option>
-              <option value="TSLA">TSLA</option>
-            </select>
+              required
+            />
+            <datalist id="upstox-backtest-symbols">
+              {instruments.map((inst) => (
+                <option key={inst.instrument_key || inst.symbol} value={inst.symbol}>
+                  {inst.name} ({inst.segment})
+                </option>
+              ))}
+            </datalist>
           </div>
 
           {/* Timeframe */}
