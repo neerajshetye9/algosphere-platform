@@ -9,9 +9,9 @@ Production-structured deployment guide across 6 core AWS services in **`ap-south
 5. **IAM** (Least-privilege EC2 instance role + AWS SSM Session Manager access, or `-c use_existing_lab_role=LabRole`)
 6. **CloudWatch** (30-day Log Groups `/algosphere/backend`, `/algosphere/frontend`, `/algosphere/nginx` + CloudWatch Agent host metrics + 4 Alarms + Operations Dashboard)
 
-> **Security & Compliance Notice:**
+> **Security & Deployment Notice:**
 > - **HTTP-only deployment is for academic/internal demonstration only.** For internet-facing multi-user use, attach a DNS domain + TLS certificate (Nginx/Certbot or ACM/CloudFront).
-> - **`MARKET_DATA_DISTRIBUTION_AUTHORIZED` defaults to `false`.** Upstox individual API access is for private account-holder use; multi-user academic demos run on approved sample data or synthetic feed (`MARKET_DATA_PROVIDER=synthetic`) unless written provider authorization is obtained.
+> - **Authorized Upstox Deployment Configured in `infrastructure/cdk/cdk.json`:** Code-level fallbacks (`backend/app/config.py`, `AlgoSphereStack`) remain fail-closed (`false`), while `infrastructure/cdk/cdk.json` sets `"distribution_authorized": "true"`, `"market_data_provider": "upstox"`, and `"enable_live_feed": "true"` for your authorized deployment. Pass `-c distribution_authorized=false -c market_data_provider=synthetic -c enable_live_feed=false` to revert to synthetic demo mode.
 
 ---
 

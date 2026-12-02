@@ -1,35 +1,49 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import json
 import os
 import aws_cdk as cdk
 from algosphere_stack import AlgoSphereStack
 
 
+def _load_file_context() -> dict:
+    cfg_path = os.path.join(os.path.dirname(__file__), "cdk.json")
+    if os.path.exists(cfg_path):
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            return json.load(fh).get("context", {}) or {}
+    return {}
+
+
 def main() -> None:
     app = cdk.App()
+    file_ctx = _load_file_context()
 
-    region = app.node.try_get_context("region") or os.getenv("CDK_DEFAULT_REGION") or "ap-south-1"
-    account = app.node.try_get_context("account") or os.getenv("CDK_DEFAULT_ACCOUNT")
+    def ctx(key: str, default: str = "") -> str:
+        val = app.node.try_get_context(key)
+        if val is not None:
+            return str(val)
+        file_val = file_ctx.get(key)
+        return str(file_val) if file_val is not None else default
 
-    env_name = app.node.try_get_context("environment") or os.getenv("ENVIRONMENT") or "production"
-    instance_type = app.node.try_get_context("instance_type") or "t3.medium"
-    db_instance_type = app.node.try_get_context("db_instance_type") or "t4g.micro"
-    repo_url = (
-        app.node.try_get_context("repo_url")
-        or "https://github.com/neerajshetye9/algosphere-platform.git"
-    )
-    repo_branch = app.node.try_get_context("repo_branch") or "feat/aws-production-hardening"
-    ssh_cidr = app.node.try_get_context("ssh_cidr") or ""
-    use_existing_lab_role = app.node.try_get_context("use_existing_lab_role") or ""
-    use_cognito = str(app.node.try_get_context("use_cognito") or "true").lower() == "true"
-    enable_live_feed = str(app.node.try_get_context("enable_live_feed") or "false").lower() == "true"
-    distribution_authorized = str(app.node.try_get_context("distribution_authorized") or "false").lower() == "true"
-    market_data_provider = app.node.try_get_context("market_data_provider") or "synthetic"
-    historical_s3_prefix = app.node.try_get_context("historical_s3_prefix") or "historical/nifty"
-    domain_name = app.node.try_get_context("domain_name") or ""
+    region = ctx("region") or os.getenv("CDK_DEFAULT_REGION") or "ap-south-1"
+    account = ctx("account") or os.getenv("CDK_DEFAULT_ACCOUNT") or None
+
+    env_name = ctx("environment") or os.getenv("ENVIRONMENT") or "production"
+    instance_type = ctx("instance_type", "t3.medium")
+    db_instance_type = ctx("db_instance_type", "t4g.micro")
+    repo_url = ctx("repo_url", "https://github.com/neerajshetye9/algosphere-platform.git")
+    repo_branch = ctx("repo_branch", "feat/aws-production-hardening")
+    ssh_cidr = ctx("ssh_cidr", "")
+    use_existing_lab_role = ctx("use_existing_lab_role", "")
+    use_cognito = ctx("use_cognito", "true").lower() == "true"
+    enable_live_feed = ctx("enable_live_feed", "false").lower() == "true"
+    distribution_authorized = ctx("distribution_authorized", "false").lower() == "true"
+    market_data_provider = ctx("market_data_provider", "synthetic")
+    historical_s3_prefix = ctx("historical_s3_prefix", "historical/nifty")
+    domain_name = ctx("domain_name", "")
     # Protect user data and S3 archives by default; pass -c retain_data=false only for ephemeral teardown
-    retain_data = str(app.node.try_get_context("retain_data") or "true").lower() == "true"
+    retain_data = ctx("retain_data", "true").lower() == "true"
 
     cdk_env = cdk.Environment(account=account, region=region) if account else cdk.Environment(region=region)
 

@@ -16,6 +16,9 @@
   },
   "context": {
     "@aws-cdk/aws-rds:lowercaseDbIdentifier": true,
-    "@aws-cdk/core:stackRelativeExports": true
+    "@aws-cdk/core:stackRelativeExports": true,
+    "distribution_authorized": "true",
+    "market_data_provider": "upstox",
+    "enable_live_feed": "true"
   }
 }
