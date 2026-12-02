@@ -9,11 +9,12 @@ from backend.app.schemas.schemas import (
 )
 from backend.app.backtesting.engine import BacktestEngine
 from backend.app.dependencies import get_current_user
+from backend.app.market_data.upstox_service import upstox_service
 
 router = APIRouter(prefix="/backtests", tags=["Backtesting"])
 
 @router.post("/run", response_model=BacktestResultResponse)
-def run_backtest(
+async def run_backtest(
     request: BacktestRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -65,8 +66,17 @@ def run_backtest(
     db.refresh(job)
 
     try:
+        prefetched_candles = None
+        if upstox_service.is_configured() or "|" in request.symbol:
+            prefetched_candles, _ = await upstox_service.get_candles(
+                request.symbol,
+                timeframe=request.timeframe,
+                start_date=request.start_date,
+                end_date=request.end_date,
+                limit=50000,
+            )
         # Run Backtest Engine
-        result = BacktestEngine.run(request, strategy_config)
+        result = BacktestEngine.run(request, strategy_config, candles=prefetched_candles)
 
         # Save result record
         job.status = "COMPLETED"

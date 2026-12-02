@@ -2,7 +2,7 @@ import asyncio
 import inspect
 import heapq
 from typing import Dict, List, Optional, Callable, Any, Tuple
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from backend.app.schemas.schemas import Candle, MarketQuote
 from backend.app.market_data.parquet_reader import ParquetDataReader, ParquetDataConflictError
 from backend.app.core.logging import logger
@@ -21,9 +21,11 @@ class ReplaySession:
         self.speed: float = 1.0  # seconds per candle = 1.0 / speed
         self.candles: List[Candle] = []
         self.current_index: int = 0
+        self.last_emitted_index: int = -1
         self.subscribers: List[Callable[[MarketQuote], Any]] = []
         self._task: Optional[asyncio.Task] = None
         self.requested_start_date: Optional[str] = None
+        self.requested_start_at: Optional[str] = None
         self.total_available_candles: int = 0
         self.candles_loaded: int = 0
         self.is_truncated: bool = False
@@ -34,10 +36,27 @@ class ReplaySession:
     def verify_ownership(self, user_id: str) -> bool:
         return self.owner_id == user_id
 
-    def load_dataset(self, symbol: str, start_date: Optional[str] = None, timeframe: str = "1m"):
+    @staticmethod
+    def _normalize_start_at(start_at: str) -> str:
+        parsed = datetime.fromisoformat(start_at.strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone(timedelta(hours=5, minutes=30)))
+        return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+    def load_dataset(
+        self,
+        symbol: str,
+        start_date: Optional[str] = None,
+        timeframe: str = "1m",
+        start_at: Optional[str] = None,
+        candles: Optional[List[Candle]] = None,
+    ):
         self.current_symbol = symbol
         self.timeframe = timeframe
         self.requested_start_date = start_date
+        normalized_start_at = self._normalize_start_at(start_at) if start_at else None
+        self.requested_start_at = normalized_start_at
+        effective_start_date = normalized_start_at[:10] if normalized_start_at else start_date
         self.max_replay_limit = MAX_REPLAY_CANDLES
 
         # Top-K min-heap bounded strictly to MAX_REPLAY_CANDLES.
@@ -46,32 +65,56 @@ class ReplaySession:
         # Key: candle.timestamp. Root of heap (min_heap[0]) has the earliest timestamp among top-K.
         min_heap: List[Tuple[str, int, Candle]] = []
         total_count = 0
+        replayable_count = 0
 
-        for batch in ParquetDataReader.iter_candles(
-            symbol=symbol,
-            start_date=start_date,
-            timeframe=timeframe,
-            batch_size=5000
-        ):
+        source_batches = (
+            [candles]
+            if candles is not None
+            else ParquetDataReader.iter_candles(
+                symbol=symbol,
+                start_date=effective_start_date,
+                timeframe=timeframe,
+                batch_size=5000,
+            )
+        )
+
+        for batch in source_batches:
             for candle in batch:
                 total_count += 1
-                item = (candle.timestamp, total_count, candle)
-                if len(min_heap) < MAX_REPLAY_CANDLES:
-                    heapq.heappush(min_heap, item)
-                else:
-                    if candle.timestamp > min_heap[0][0]:
-                        heapq.heappushpop(min_heap, item)
+                normalized_candle_time = (
+                    self._normalize_start_at(candle.timestamp) if normalized_start_at else candle.timestamp
+                )
+                if normalized_start_at and normalized_candle_time < normalized_start_at:
+                    continue
+                replayable_count += 1
 
-        self.total_available_candles = total_count
-        self.is_truncated = total_count > MAX_REPLAY_CANDLES
+                if normalized_start_at:
+                    # Keep the first bars after a user-selected start, even
+                    # when that point predates the latest 50k-candle window.
+                    reverse_timestamp = "".join(chr(255 - ord(char)) for char in normalized_candle_time)
+                    item = (reverse_timestamp, total_count, candle)
+                    if len(min_heap) < MAX_REPLAY_CANDLES:
+                        heapq.heappush(min_heap, item)
+                    elif reverse_timestamp > min_heap[0][0]:
+                        heapq.heapreplace(min_heap, item)
+                else:
+                    item = (candle.timestamp, total_count, candle)
+                    if len(min_heap) < MAX_REPLAY_CANDLES:
+                        heapq.heappush(min_heap, item)
+                    elif candle.timestamp > min_heap[0][0]:
+                        heapq.heapreplace(min_heap, item)
+
+        eligible_count = replayable_count if normalized_start_at else total_count
+        self.total_available_candles = eligible_count
+        self.is_truncated = eligible_count > MAX_REPLAY_CANDLES
         if self.is_truncated:
             logger.warning(
-                f"Replay dataset for {symbol} ({total_count} candles) capped to latest {MAX_REPLAY_CANDLES} "
+                f"Replay dataset for {symbol} ({eligible_count} candles) capped to {MAX_REPLAY_CANDLES} "
                 f"to prevent unbounded memory growth in real-time replay session {self.session_id}."
             )
 
-        # Sort the retained latest 50,000 candles in chronological order
-        min_heap.sort(key=lambda x: (x[0], x[1]))
+        # Restore chronological order after either bounded heap strategy.
+        min_heap.sort(key=lambda x: (x[2].timestamp, x[1]))
 
         # Validate duplicate integrity on the retained window
         deduped: List[Candle] = []
@@ -97,14 +140,23 @@ class ReplaySession:
         self.first_replay_timestamp = self.candles[0].timestamp if self.candles else None
         self.last_replay_timestamp = self.candles[-1].timestamp if self.candles else None
         self.current_index = 0
+        self.last_emitted_index = -1
         logger.info(
             f"Loaded {self.candles_loaded} replay candles (total available: {self.total_available_candles}, "
             f"truncated: {self.is_truncated}) for {symbol} ({timeframe}) in session {self.session_id}"
         )
 
-    async def start(self, symbol: str, start_date: Optional[str] = None, speed: float = 2.0, timeframe: str = "1m"):
+    async def start(
+        self,
+        symbol: str,
+        start_date: Optional[str] = None,
+        speed: float = 2.0,
+        timeframe: str = "1m",
+        start_at: Optional[str] = None,
+        candles: Optional[List[Candle]] = None,
+    ):
         await self.stop()
-        self.load_dataset(symbol, start_date, timeframe)
+        self.load_dataset(symbol, start_date, timeframe, start_at, candles=candles)
         self.speed = max(0.1, min(speed, 50.0))
         self.is_running = True
         self.is_paused = False
@@ -145,9 +197,11 @@ class ReplaySession:
             "is_running": self.is_running,
             "is_paused": self.is_paused,
             "current_index": self.current_index,
+            "last_emitted_index": self.last_emitted_index,
             "total_candles": len(self.candles),
             "progress_pct": round((self.current_index / len(self.candles)) * 100.0, 2) if self.candles else 0.0,
             "requested_start_date": self.requested_start_date,
+            "requested_start_at": self.requested_start_at,
             "first_replay_timestamp": self.first_replay_timestamp,
             "last_replay_timestamp": self.last_replay_timestamp,
             "total_available_candles": self.total_available_candles,
@@ -171,6 +225,7 @@ class ReplaySession:
                 continue
 
             candle = self.candles[self.current_index]
+            self.last_emitted_index = self.current_index
             prev_candle = self.candles[self.current_index - 1] if self.current_index > 0 else candle
 
             change = round(candle.close - prev_candle.close, 2)
@@ -207,6 +262,12 @@ class ReplaySession:
 
         self.is_running = False
         logger.info(f"Replay finished for {self.current_symbol} in session {self.session_id}")
+
+    def current_replay_candle(self) -> Optional[Candle]:
+        """Return the last candle actually emitted, never a client supplied price."""
+        if self.last_emitted_index < 0 or self.last_emitted_index >= len(self.candles):
+            return None
+        return self.candles[self.last_emitted_index]
 
 
 class MarketReplayManager:
@@ -288,10 +349,12 @@ class MarketReplayManager:
         speed: float = 2.0,
         timeframe: str = "1m",
         session_id: str = "default",
-        owner_id: str = "system"
+        owner_id: str = "system",
+        start_at: Optional[str] = None,
+        candles: Optional[List[Candle]] = None,
     ):
         sess = self.get_or_create_session(session_id, owner_id=owner_id)
-        await sess.start(symbol, start_date, speed, timeframe)
+        await sess.start(symbol, start_date, speed, timeframe, start_at=start_at, candles=candles)
 
     async def pause(self, session_id: str = "default", owner_id: str = "system"):
         sess = self.get_session(session_id, owner_id=owner_id)
