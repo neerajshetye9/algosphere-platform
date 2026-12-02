@@ -8,6 +8,7 @@ import {
   Wallet, PieChart, LogOut, User as UserIcon, RefreshCw 
 } from 'lucide-react';
 import { api, getAuthToken, removeAuthToken } from '@/lib/api';
+import { cognitoSignOut } from '@/lib/cognito';
 
 export default function Navbar() {
   const pathname = usePathname();
@@ -31,7 +32,8 @@ export default function Navbar() {
     }
   }, [pathname]);
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    await cognitoSignOut();
     removeAuthToken();
     setUser(null);
     router.push('/login');

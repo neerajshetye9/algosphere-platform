@@ -35,14 +35,19 @@ class AlgoSphereStack(Stack):
         construct_id: str,
         *,
         env_name: str = "production",
-        instance_type_str: str = "t3.small",
+        instance_type_str: str = "t3.medium",
         db_instance_type_str: str = "t4g.micro",
         repo_url: str = "https://github.com/neerajshetye9/algosphere-platform.git",
-        repo_branch: str = "main",
+        repo_branch: str = "feat/aws-production-hardening",
         ssh_cidr: str = "",
         use_existing_lab_role: str = "",
-        use_cognito: bool = False,
-        retain_data: bool = False,
+        use_cognito: bool = True,
+        enable_live_feed: bool = False,
+        distribution_authorized: bool = False,
+        market_data_provider: str = "synthetic",
+        historical_s3_prefix: str = "historical/nifty",
+        domain_name: str = "",
+        retain_data: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -129,6 +134,33 @@ class AlgoSphereStack(Stack):
                 secret_string_template='{"username": "admin"}',
                 generate_string_key="password",
                 password_length=20,
+                exclude_punctuation=True,
+            ),
+            removal_policy=removal_policy,
+        )
+
+        # Persistent application signing secrets (never regenerated on EC2 replacement)
+        app_secrets = secretsmanager.Secret(
+            self,
+            "AppSigningSecrets",
+            secret_name="algosphere/prod/app-secrets",
+            description="Persistent JWT SECRET_KEY and INTERNAL_INGESTION_SECRET for AlgoSphere",
+            generate_secret_string=secretsmanager.SecretStringGenerator(
+                secret_string_template="{}",
+                generate_string_key="SECRET_KEY",
+                password_length=64,
+                exclude_punctuation=True,
+            ),
+            removal_policy=removal_policy,
+        )
+
+        internal_ingestion_secret = secretsmanager.Secret(
+            self,
+            "InternalIngestionSecret",
+            secret_name="algosphere/prod/internal-ingestion-secret",
+            description="Persistent internal ingestion worker HMAC/bearer token",
+            generate_secret_string=secretsmanager.SecretStringGenerator(
+                password_length=64,
                 exclude_punctuation=True,
             ),
             removal_policy=removal_policy,
@@ -239,6 +271,8 @@ class AlgoSphereStack(Stack):
             )
             market_data_bucket.grant_read_write(ec2_role)
             db_secret.grant_read(ec2_role)
+            app_secrets.grant_read(ec2_role)
+            internal_ingestion_secret.grant_read(ec2_role)
             backend_log_group.grant_write(ec2_role)
             frontend_log_group.grant_write(ec2_role)
             nginx_log_group.grant_write(ec2_role)
@@ -390,7 +424,7 @@ class AlgoSphereStack(Stack):
             "fi",
             "mkdir -p /opt/algosphere/backend_data/upstox_historical /opt/algosphere/backend_data/instruments",
             "",
-            "# 6. Resolve RDS credentials from Secrets Manager + optional Upstox token from SSM Parameter Store",
+            "# 6. Resolve persistent DB + app signing secrets from Secrets Manager (never regenerated on EC2 replacement)",
             f"AWS_REGION=\"{self.region}\"",
             f"DB_SECRET_JSON=$(aws secretsmanager get-secret-value --region \"$AWS_REGION\" --secret-id \"{db_secret.secret_arn}\" --query SecretString --output text)",
             "DB_USER=$(echo \"$DB_SECRET_JSON\" | jq -r '.username')",
@@ -398,12 +432,17 @@ class AlgoSphereStack(Stack):
             f"DB_HOST=\"{db_instance.db_instance_endpoint_address}\"",
             "DATABASE_URL=\"mysql+pymysql://${DB_USER}:${DB_PASS}@${DB_HOST}:3306/algosphere\"",
             "",
+            f"SECRET_KEY=$(aws secretsmanager get-secret-value --region \"$AWS_REGION\" --secret-id \"{app_secrets.secret_arn}\" --query SecretString --output text | jq -r '.SECRET_KEY')",
+            f"INTERNAL_SECRET=$(aws secretsmanager get-secret-value --region \"$AWS_REGION\" --secret-id \"{internal_ingestion_secret.secret_arn}\" --query SecretString --output text)",
             "UPSTOX_TOKEN=$(aws ssm get-parameter --region \"$AWS_REGION\" --name /algosphere/prod/upstox-access-token --with-decryption --query Parameter.Value --output text 2>/dev/null || echo '')",
-            "UPSTOX_FEED=\"false\"",
-            "if [ -n \"$UPSTOX_TOKEN\" ]; then UPSTOX_FEED=\"true\"; fi",
-            "",
-            "SECRET_KEY=$(aws ssm get-parameter --region \"$AWS_REGION\" --name /algosphere/prod/secret-key --with-decryption --query Parameter.Value --output text 2>/dev/null || openssl rand -hex 32)",
-            "INTERNAL_SECRET=$(aws ssm get-parameter --region \"$AWS_REGION\" --name /algosphere/prod/internal-ingestion-secret --with-decryption --query Parameter.Value --output text 2>/dev/null || openssl rand -hex 32)",
+            "UPSTOX_ACCESS_VAL=\"\"",
+            "UPSTOX_TYPE_VAL=\"standard\"",
+            "if echo \"$UPSTOX_TOKEN\" | jq -e . >/dev/null 2>&1; then",
+            "  UPSTOX_ACCESS_VAL=$(echo \"$UPSTOX_TOKEN\" | jq -r '.access_token // empty')",
+            "  UPSTOX_TYPE_VAL=$(echo \"$UPSTOX_TOKEN\" | jq -r '.token_type // \"standard\"')",
+            "else",
+            "  UPSTOX_ACCESS_VAL=\"$UPSTOX_TOKEN\"",
+            "fi",
             "",
             "# Wait until MySQL endpoint accepts connections before starting backend",
             "for i in $(seq 1 30); do",
@@ -412,52 +451,68 @@ class AlgoSphereStack(Stack):
             "  sleep 10",
             "done",
             "",
-            "# 7. Seed sample parquet files into S3 market data bucket if not present",
-            f"aws s3 cp /opt/algosphere/data-pipelines/sample_data/ \"s3://{market_data_bucket.bucket_name}/historical/1m/\" --recursive --exclude \"*\" --include \"*.parquet\" --region \"$AWS_REGION\" || true",
-            "",
-            "# 8. Write production .env (never checked into git)",
+            "# 7. Write production .env (never checked into git; historical dataset sync runs separately via CLI)",
             "IMDS_TOKEN=$(curl -s -X PUT 'http://169.254.169.254/latest/api/token' -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)",
             "PUBLIC_IP=$(curl -s -H \"X-aws-ec2-metadata-token: $IMDS_TOKEN\" http://169.254.169.254/latest/meta-data/public-ipv4 || echo '127.0.0.1')",
+            f"HIST_ROOT=\"s3://{market_data_bucket.bucket_name}/{historical_s3_prefix.strip('/')}\"" if historical_s3_prefix.strip() else "HIST_ROOT=\"\"",
+            f"DOMAIN_ORIGIN=\"https://{domain_name.strip()}\"" if domain_name.strip() else "DOMAIN_ORIGIN=\"http://${PUBLIC_IP}\"",
             "cat << ENV_EOF > /opt/algosphere/.env",
             f"ENVIRONMENT={env_name}",
             "LOG_LEVEL=INFO",
+            "AUTO_RUN_CREATE_ALL=false",
+            "RUN_MIGRATIONS=true",
+            "UVICORN_WORKERS=2",
+            "AWS_LOAD_RUNTIME_SECRETS=true",
+            f"AWS_SECRETS_APP_CONFIG_ID={app_secrets.secret_name}",
+            "AWS_SSM_UPSTOX_TOKEN_PARAM=/algosphere/prod/upstox-access-token",
             "SECRET_KEY=${SECRET_KEY}",
             "INTERNAL_INGESTION_SECRET=${INTERNAL_SECRET}",
             "DATABASE_URL=${DATABASE_URL}",
             "STORAGE_BACKEND=s3",
-            "S3_DATASET_PREFIX=historical/1m",
+            f"S3_DATASET_PREFIX={historical_s3_prefix.strip('/')}",
+            "HISTORICAL_DATA_ROOT=${HIST_ROOT}",
             f"AWS_REGION={self.region}",
             f"S3_MARKET_DATA_BUCKET={market_data_bucket.bucket_name}",
             f"COGNITO_USER_POOL_ID={user_pool.user_pool_id}",
             f"COGNITO_APP_CLIENT_ID={app_client.user_pool_client_id}",
             f"COGNITO_REGION={self.region}",
             f"USE_COGNITO={'true' if use_cognito else 'false'}",
-            "UPSTOX_ACCESS_TOKEN=${UPSTOX_TOKEN}",
-            "UPSTOX_LIVE_FEED_ENABLED=${UPSTOX_FEED}",
-            "UPSTOX_MARKET_DATA_MODE=full",
+            f"MARKET_DATA_DISTRIBUTION_AUTHORIZED={'true' if distribution_authorized else 'false'}",
+            f"MARKET_DATA_PROVIDER={market_data_provider}",
+            "UPSTOX_ACCESS_TOKEN=${UPSTOX_ACCESS_VAL}",
+            "UPSTOX_TOKEN_TYPE=${UPSTOX_TYPE_VAL}",
+            f"UPSTOX_LIVE_FEED_ENABLED={'true' if enable_live_feed else 'false'}",
+            "UPSTOX_MARKET_DATA_MODE=ltpc",
             "NEXT_PUBLIC_API_URL=/api/v1",
             "NEXT_PUBLIC_WS_URL=/ws/market",
             f"CW_BACKEND_LOG_GROUP={backend_log_group.log_group_name}",
             f"CW_FRONTEND_LOG_GROUP={frontend_log_group.log_group_name}",
-            "CORS_ORIGINS=[\"http://${PUBLIC_IP}\",\"https://${PUBLIC_IP}\",\"http://localhost:3000\"]",
+            "CORS_ORIGINS=[\"${DOMAIN_ORIGIN}\",\"http://${PUBLIC_IP}\",\"https://${PUBLIC_IP}\"]",
             "ENV_EOF",
             "chmod 600 /opt/algosphere/.env",
             "",
-            "# 9. Helper command to rotate daily Upstox token & restart backend",
+            "# 8. Helper command to rotate Upstox token from SSM & reload backend without regenerating app secrets",
             "cat << 'ROTATE_EOF' > /usr/local/bin/algosphere-set-upstox-token",
             "#!/usr/bin/env bash",
             "set -euo pipefail",
-            "NEW_TOKEN=\"${1:-}\"",
-            "if [ -z \"$NEW_TOKEN\" ]; then",
-            "  NEW_TOKEN=$(aws ssm get-parameter --region " + self.region + " --name /algosphere/prod/upstox-access-token --with-decryption --query Parameter.Value --output text)",
+            "RAW_PARAM=\"${1:-}\"",
+            "if [ -z \"$RAW_PARAM\" ]; then",
+            "  RAW_PARAM=$(aws ssm get-parameter --region " + self.region + " --name /algosphere/prod/upstox-access-token --with-decryption --query Parameter.Value --output text)",
+            "fi",
+            "if echo \"$RAW_PARAM\" | jq -e . >/dev/null 2>&1; then",
+            "  NEW_TOKEN=$(echo \"$RAW_PARAM\" | jq -r '.access_token')",
+            "  NEW_TYPE=$(echo \"$RAW_PARAM\" | jq -r '.token_type // \"standard\"')",
+            "else",
+            "  NEW_TOKEN=\"$RAW_PARAM\"",
+            "  NEW_TYPE=\"standard\"",
             "fi",
             "sed -i \"s|^UPSTOX_ACCESS_TOKEN=.*|UPSTOX_ACCESS_TOKEN=${NEW_TOKEN}|\" /opt/algosphere/.env",
-            "sed -i \"s|^UPSTOX_LIVE_FEED_ENABLED=.*|UPSTOX_LIVE_FEED_ENABLED=true|\" /opt/algosphere/.env",
+            "sed -i \"s|^UPSTOX_TOKEN_TYPE=.*|UPSTOX_TOKEN_TYPE=${NEW_TYPE}|\" /opt/algosphere/.env",
             "cd /opt/algosphere && docker compose -f docker-compose.yml -f docker-compose.aws.yml up -d backend",
             "ROTATE_EOF",
             "chmod +x /usr/local/bin/algosphere-set-upstox-token",
             "",
-            "# 10. Launch Redis + FastAPI Backend + Next.js Frontend containers",
+            "# 9. Launch Redis + FastAPI Backend (with Alembic upgrade + 2 workers) + Next.js Frontend containers",
             "cd /opt/algosphere",
             "docker compose -f docker-compose.yml -f docker-compose.aws.yml up -d --build",
         )
@@ -583,12 +638,25 @@ class AlgoSphereStack(Stack):
         # ------------------------------------------------------------------
         # Stack Outputs
         # ------------------------------------------------------------------
-        CfnOutput(self, "AppUrl", value=f"http://{eip.ref}", description="Open AlgoSphere Web Terminal")
+        CfnOutput(
+            self,
+            "AppUrl",
+            value=f"https://{domain_name.strip()}" if domain_name.strip() else f"http://{eip.ref}",
+            description="AlgoSphere Web Terminal URL (HTTP-only without domain/TLS is for demonstration only)",
+        )
+        CfnOutput(self, "ConfiguredDeployBranch", value=repo_branch)
+        CfnOutput(self, "RetentionProtection", value="RETAIN_AND_SNAPSHOT" if retain_data else "EPHEMERAL_DESTROY")
         CfnOutput(self, "Ec2InstanceId", value=ec2_instance.instance_id, description="EC2 host ID (connect via AWS SSM)")
         CfnOutput(self, "ElasticIpAddress", value=eip.ref)
         CfnOutput(self, "RdsEndpoint", value=db_instance.db_instance_endpoint_address)
         CfnOutput(self, "DatabaseSecretArn", value=db_secret.secret_arn)
+        CfnOutput(self, "AppSecretsArn", value=app_secrets.secret_arn)
         CfnOutput(self, "MarketDataBucketName", value=market_data_bucket.bucket_name)
         CfnOutput(self, "CognitoUserPoolId", value=user_pool.user_pool_id)
         CfnOutput(self, "CognitoAppClientId", value=app_client.user_pool_client_id)
         CfnOutput(self, "BackendLogGroupName", value=backend_log_group.log_group_name)
+        CfnOutput(
+            self,
+            "CloudWatchAlarmNotice",
+            value="Alarms monitor EC2 CPU/StatusCheck and RDS CPU/Storage. Attach an SNS email subscription in AWS Console if email alerts are required.",
+        )

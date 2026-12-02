@@ -1,3 +1,5 @@
+import { clearCognitoStorage, refreshCognitoTokenIfNeeded } from '@/lib/cognito';
+
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000/api/v1';
 
 export function getAuthToken(): string | null {
@@ -10,30 +12,43 @@ export function getAuthToken(): string | null {
 export function setAuthToken(token: string) {
   if (typeof window !== 'undefined') {
     localStorage.setItem('algosphere_token', token);
+    if (!localStorage.getItem('algosphere_auth_mode')) {
+      localStorage.setItem('algosphere_auth_mode', 'local');
+    }
   }
 }
 
 export function removeAuthToken() {
-  if (typeof window !== 'undefined') {
-    localStorage.removeItem('algosphere_token');
-  }
+  clearCognitoStorage();
 }
 
 async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-  const token = getAuthToken();
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(options.headers as Record<string, string>),
+  let token = await refreshCognitoTokenIfNeeded(false);
+  if (!token) token = getAuthToken();
+
+  const makeHeaders = (bearer: string | null) => {
+    const h: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(options.headers as Record<string, string>),
+    };
+    if (bearer) h['Authorization'] = `Bearer ${bearer}`;
+    return h;
   };
 
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
-
-  const res = await fetch(`${API_BASE}${endpoint}`, {
+  let res = await fetch(`${API_BASE}${endpoint}`, {
     ...options,
-    headers,
+    headers: makeHeaders(token),
   });
+
+  if (res.status === 401 && typeof window !== 'undefined' && localStorage.getItem('algosphere_auth_mode') === 'cognito') {
+    const refreshed = await refreshCognitoTokenIfNeeded(true);
+    if (refreshed) {
+      res = await fetch(`${API_BASE}${endpoint}`, {
+        ...options,
+        headers: makeHeaders(refreshed),
+      });
+    }
+  }
 
   if (!res.ok) {
     let errorDetail = 'API request failed';
@@ -51,6 +66,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 
 export const api = {
   // Auth & User Isolation
+  getAuthConfig: () => request<any>('/auth/config'),
   register: (data: any) => request<any>('/auth/register', { method: 'POST', body: JSON.stringify(data) }),
   login: (data: any) => request<any>('/auth/login', { method: 'POST', body: JSON.stringify(data) }),
   getMe: () => request<any>('/auth/me'),

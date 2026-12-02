@@ -1,3 +1,6 @@
+import { getAuthToken } from '@/lib/api';
+import { refreshCognitoTokenIfNeeded } from '@/lib/cognito';
+
 type MessageHandler = (data: any) => void;
 
 class MarketWebSocket {
@@ -19,43 +22,49 @@ class MarketWebSocket {
     if (token !== undefined) this.token = token;
     this.isConnecting = true;
 
-    try {
-      const resolvedBase = this.url.startsWith('/')
-        ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}${this.url}`
-        : this.url;
-      const url = new URL(resolvedBase);
-      if (this.token) url.searchParams.set('token', this.token);
-      this.ws = new WebSocket(url.toString());
+    void (async () => {
+      try {
+        const fresh = await refreshCognitoTokenIfNeeded(false);
+        const activeToken = fresh || this.token || getAuthToken();
+        if (activeToken) this.token = activeToken;
 
-      this.ws.onopen = () => {
+        const resolvedBase = this.url.startsWith('/')
+          ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}${this.url}`
+          : this.url;
+        const url = new URL(resolvedBase);
+        if (activeToken) url.searchParams.set('token', activeToken);
+        this.ws = new WebSocket(url.toString());
+
+        this.ws.onopen = () => {
+          this.isConnecting = false;
+          console.log('[AlgoSphere WS] Connected to market stream');
+          if (this.marketSymbols.size) this.sendMarketSubscription();
+          this.replaySessions.forEach((sessionId) => this.sendReplaySubscription(sessionId));
+        };
+
+        this.ws.onmessage = (event) => {
+          try {
+            const parsed = JSON.parse(event.data);
+            this.handlers.forEach((h) => h(parsed));
+          } catch (e) {
+            console.error('[AlgoSphere WS] Failed to parse message', e);
+          }
+        };
+
+        this.ws.onclose = () => {
+          this.ws = null;
+          this.isConnecting = false;
+          setTimeout(() => this.connect(), this.reconnectInterval);
+        };
+
+        this.ws.onerror = (err) => {
+          console.warn('[AlgoSphere WS] WebSocket encountered error', err);
+          if (this.ws) this.ws.close();
+        };
+      } catch {
         this.isConnecting = false;
-        console.log('[AlgoSphere WS] Connected to market stream');
-        if (this.marketSymbols.size) this.sendMarketSubscription();
-        this.replaySessions.forEach((sessionId) => this.sendReplaySubscription(sessionId));
-      };
-
-      this.ws.onmessage = (event) => {
-        try {
-          const parsed = JSON.parse(event.data);
-          this.handlers.forEach((h) => h(parsed));
-        } catch (e) {
-          console.error('[AlgoSphere WS] Failed to parse message', e);
-        }
-      };
-
-      this.ws.onclose = () => {
-        this.ws = null;
-        this.isConnecting = false;
-        setTimeout(() => this.connect(), this.reconnectInterval);
-      };
-
-      this.ws.onerror = (err) => {
-        console.warn('[AlgoSphere WS] WebSocket encountered error', err);
-        if (this.ws) this.ws.close();
-      };
-    } catch (e) {
-      this.isConnecting = false;
-    }
+      }
+    })();
   }
 
   private normalizeKey(symbol: string): string {
